@@ -1392,11 +1392,14 @@ async fn follow_departure(
     }
     for target in targets {
         match follow_on(target, departure, registry, channel_pool).await {
-            Ok(Some(slot)) => {
-                info!(route = %target, host = slot, "linked device followed the keyboard");
+            Ok((slot, LinkedMove::Left { writes })) => {
+                info!(route = %target, host = slot, writes, "linked device followed the keyboard");
             }
-            Ok(None) => {
-                debug!(route = %target, host, "linked device already uses the keyboard's host");
+            Ok((slot, LinkedMove::AlreadyThere)) => {
+                debug!(route = %target, host = slot, "linked device already uses the keyboard's host");
+            }
+            Ok((slot, LinkedMove::StillHere)) => {
+                warn!(route = %target, host = slot, "linked device ignored the host switch after the keyboard left");
             }
             Err(error) => {
                 info!(%error, route = %target, host, "linked device could not follow the keyboard");
@@ -1406,13 +1409,13 @@ async fn follow_departure(
 }
 
 /// Move `target` after the keyboard of `departure`. Returns the slot that it
-/// switched to, or `None` when it already used that slot.
+/// was told to use, and what became of it.
 async fn follow_on(
     target: &DeviceRoute,
     departure: Departure<'_>,
     registry: &ChannelRegistry,
     channel_pool: &ChannelPool,
-) -> Result<Option<u8>, HostSwitchError> {
+) -> Result<(u8, LinkedMove), HostSwitchError> {
     let channel = follower_channel(target, departure.keyboard, registry, channel_pool).await?;
     let (slot, change) = prepare_follower_change(
         channel,
@@ -1421,7 +1424,7 @@ async fn follow_on(
         departure.host,
     )
     .await?;
-    Ok(apply_host_change(change).await?.then_some(slot))
+    Ok((slot, move_and_confirm(change).await?))
 }
 
 /// Read-only checks before the linked device at `device_index` follows a
@@ -1504,14 +1507,14 @@ pub async fn switch_linked_hosts(
         )
         .await;
         match prepared {
-            Ok((slot, change)) => match move_before_keyboard(change).await {
-                Ok(LeadingMove::Left { writes }) => {
+            Ok((slot, change)) => match move_and_confirm(change).await {
+                Ok(LinkedMove::Left { writes }) => {
                     info!(route = %target, host = slot, writes, "linked device left for the requested host");
                 }
-                Ok(LeadingMove::AlreadyThere) => {
+                Ok(LinkedMove::AlreadyThere) => {
                     debug!(route = %target, host = slot, "linked device already uses the requested host");
                 }
-                Ok(LeadingMove::StillHere) => {
+                Ok(LinkedMove::StillHere) => {
                     warn!(route = %target, host = slot, "linked device ignored the host switch; the keyboard leaves without it");
                 }
                 Err(error) => {
@@ -1976,9 +1979,9 @@ async fn apply_host_change(change: PreparedHostChange) -> Result<bool, HostSwitc
     Ok(true)
 }
 
-/// What became of a linked device that is moved before its keyboard.
+/// What became of a linked device that was told to move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeadingMove {
+enum LinkedMove {
     /// It stopped answering on this host after this many writes.
     Left { writes: u32 },
     /// It already used the requested host, so nothing was written.
@@ -1994,9 +1997,9 @@ enum LeadingMove {
 /// MX Anywhere 2S still answered on this host after the keyboard's own switch
 /// followed its write by 3 ms on one Unifying receiver. Any failed read counts
 /// as gone, because a device that left can only fail to answer.
-async fn move_before_keyboard(change: PreparedHostChange) -> Result<LeadingMove, HostSwitchError> {
+async fn move_and_confirm(change: PreparedHostChange) -> Result<LinkedMove, HostSwitchError> {
     if !change.required {
-        return Ok(LeadingMove::AlreadyThere);
+        return Ok(LinkedMove::AlreadyThere);
     }
     for writes in 1..=FOLLOWER_SWITCH_WRITES {
         timed_hidpp(
@@ -2009,11 +2012,11 @@ async fn move_before_keyboard(change: PreparedHostChange) -> Result<LeadingMove,
             sleep(FOLLOWER_POLL_INTERVAL).await;
             let read = timeout(FOLLOWER_POLL_TIMEOUT, change.feature.get_host_info()).await;
             if !matches!(read, Ok(Ok(info)) if info.current_host != change.host) {
-                return Ok(LeadingMove::Left { writes });
+                return Ok(LinkedMove::Left { writes });
             }
         }
     }
-    Ok(LeadingMove::StillHere)
+    Ok(LinkedMove::StillHere)
 }
 
 async fn open_channel(

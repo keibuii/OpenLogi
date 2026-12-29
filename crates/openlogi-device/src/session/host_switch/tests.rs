@@ -981,6 +981,23 @@ fn bolt_pair(request: &[u8], keyboard: PairedKeyboard) -> Option<Vec<u8>> {
     Some(response)
 }
 
+/// [`bolt_pair`] with a mouse that leaves this host on its first switch.
+fn leaving_mouse(keyboard: PairedKeyboard) -> impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let gone = AtomicBool::new(false);
+    move |request| {
+        if is_request(request, MOUSE_SLOT, MOUSE_CHANGE_HOST_INDEX, 1) {
+            gone.store(true, Ordering::SeqCst);
+            return None;
+        }
+        if request[1] == MOUSE_SLOT && gone.load(Ordering::SeqCst) {
+            return Some(register_error(request, 0x04));
+        }
+        bolt_pair(request, keyboard)
+    }
+}
+
 /// The control ID (low byte) of the keyboard's key for host 1 in
 /// [`bolt_pair`].
 const HOST_1_CID: u8 = 0xd2;
@@ -1050,7 +1067,7 @@ async fn trigger_session(
     ready: (u8, u8),
     report: Vec<u8>,
 ) -> (SessionResult, Vec<Vec<u8>>) {
-    let session = RunningSession::start(move |request| bolt_pair(request, keyboard)).await;
+    let session = RunningSession::start(leaving_mouse(keyboard)).await;
     let (ready_index, ready_function) = ready;
     session.written(ready_index, ready_function, 1).await;
     session.send(report);
@@ -1267,7 +1284,7 @@ fn moves_mouse_to_host_1(writes: &[Vec<u8>]) -> bool {
 /// Move the mouse of [`bolt_pair`] to host 1 ahead of its keyboard. The mouse
 /// leaves on write number `leaves_on`, or never. Returns what became of it and
 /// how many switches were written.
-async fn move_mouse_ahead(leaves_on: Option<usize>) -> (super::LeadingMove, usize) {
+async fn move_mouse_ahead(leaves_on: Option<usize>) -> (super::LinkedMove, usize) {
     let keyboard = PairedKeyboard {
         change_host_version: 1,
         announces: false,
@@ -1294,7 +1311,7 @@ async fn move_mouse_ahead(leaves_on: Option<usize>) -> (super::LeadingMove, usiz
     let change = super::prepare_host_change_on(&channel, MOUSE_SLOT, 1)
         .await
         .expect("the mouse is here and has host 1");
-    let moved = super::move_before_keyboard(change)
+    let moved = super::move_and_confirm(change)
         .await
         .expect("the scripted writes succeed");
     let written = handle
@@ -1308,7 +1325,7 @@ async fn move_mouse_ahead(leaves_on: Option<usize>) -> (super::LeadingMove, usiz
 #[tokio::test]
 async fn a_linked_device_that_leaves_is_told_once() {
     let (moved, written) = move_mouse_ahead(Some(1)).await;
-    assert_eq!(moved, super::LeadingMove::Left { writes: 1 });
+    assert_eq!(moved, super::LinkedMove::Left { writes: 1 });
     assert_eq!(written, 1);
 }
 
@@ -1316,14 +1333,14 @@ async fn a_linked_device_that_leaves_is_told_once() {
 #[tokio::test]
 async fn a_linked_device_that_ignores_the_first_switch_is_told_again() {
     let (moved, written) = move_mouse_ahead(Some(2)).await;
-    assert_eq!(moved, super::LeadingMove::Left { writes: 2 });
+    assert_eq!(moved, super::LinkedMove::Left { writes: 2 });
     assert_eq!(written, 2);
 }
 
 #[tokio::test]
 async fn a_linked_device_that_never_leaves_does_not_hold_the_keyboard_forever() {
     let (moved, written) = move_mouse_ahead(None).await;
-    assert_eq!(moved, super::LeadingMove::StillHere);
+    assert_eq!(moved, super::LinkedMove::StillHere);
     assert_eq!(written, 3);
 }
 
@@ -1915,6 +1932,43 @@ async fn a_reconnected_keyboard_has_its_host_keys_armed_again() {
         Some(1),
         "the heard switch is remembered"
     );
+}
+
+/// The mouse ignores the first write. Counter-proof: a single unconfirmed
+/// write leaves it here after the keyboard left.
+#[tokio::test]
+async fn a_mouse_that_ignores_the_first_switch_is_told_again_after_a_departure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 2,
+        announces: true,
+        hosts_info: false,
+        host_key: None,
+    };
+    let switches = Arc::new(AtomicUsize::new(0));
+    let session = RunningSession::start({
+        let switches = Arc::clone(&switches);
+        move |request| {
+            if is_request(request, MOUSE_SLOT, MOUSE_CHANGE_HOST_INDEX, 1) {
+                switches.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            if request[1] == MOUSE_SLOT && switches.load(Ordering::SeqCst) > 1 {
+                return Some(register_error(request, 0x04));
+            }
+            bolt_pair(request, keyboard)
+        }
+    })
+    .await;
+    session.written(CHANGE_HOST_INDEX, 4, 1).await;
+    session.send(announcement(0, 1));
+    let (outcome, _) = session.outcome().await;
+    assert!(matches!(
+        outcome,
+        Ok(HostSwitchSessionOutcome::Departed { .. })
+    ));
+    assert_eq!(switches.load(Ordering::SeqCst), 2);
 }
 
 /// The firmware drops the diversion without a reconnect report. Counter-proof:
