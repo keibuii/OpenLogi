@@ -6,8 +6,8 @@
 //! keyboard is of this kind, so no arming is fast enough to hear them all.
 //!
 //! A keyboard that answered a moment ago and is then gone did not fall
-//! asleep. When it has exactly one other paired slot, that slot is where it
-//! went.
+//! asleep. It went to its only other paired slot, or, with several, most
+//! likely to the slot of its last heard switch.
 
 use std::{
     collections::HashMap,
@@ -32,26 +32,59 @@ const PRESENCE_TIMEOUT: Duration = Duration::from_millis(500);
 const PRESENCE_ATTEMPTS: u32 = 2;
 const PRESENCE_RETRY_DELAY: Duration = Duration::from_millis(150);
 
-/// The slot tables of the keyboards that sessions watched, kept from one
+/// What sessions learned about the keyboards they watched, kept from one
 /// session to the next: a keyboard that left can no longer be asked.
 #[derive(Clone, Default)]
-pub struct HostSwitchMemory(Arc<Mutex<HashMap<DeviceRoute, HostTable>>>);
+pub struct HostSwitchMemory(Arc<Mutex<HashMap<DeviceRoute, KnownKeyboard>>>);
+
+#[derive(Default)]
+struct KnownKeyboard {
+    table: Option<HostTable>,
+    /// The host of the last switch that a session heard.
+    last_destination: Option<u8>,
+}
 
 impl HostSwitchMemory {
     pub(super) fn remember(&self, keyboard: &DeviceRoute, table: HostTable) {
         debug!(route = %keyboard, ?table, "keyboard host slots read");
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(keyboard.clone(), table);
+        self.update(keyboard, |known| known.table = Some(table));
+    }
+
+    pub(super) fn remember_destination(&self, keyboard: &DeviceRoute, host: u8) {
+        self.update(keyboard, |known| known.last_destination = Some(host));
     }
 
     pub(super) fn table(&self, keyboard: &DeviceRoute) -> Option<HostTable> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(keyboard)
-            .cloned()
+        self.read(keyboard, |known| known.table.clone())
+    }
+
+    /// Where the keyboard goes from `current` when nothing reported it: its
+    /// only other paired slot, or else the slot of its last heard switch.
+    /// A slot can keep a pairing that is no longer used, so more than one
+    /// paired slot is common. `None` when neither names a paired slot.
+    pub(super) fn likely_destination(&self, keyboard: &DeviceRoute, current: u8) -> Option<u8> {
+        self.read(keyboard, |known| {
+            let table = known.table.as_ref()?;
+            table.only_other_host(current).or_else(|| {
+                known
+                    .last_destination
+                    .filter(|&host| host != current && table.is_paired_slot(host))
+            })
+        })
+    }
+
+    fn update(&self, keyboard: &DeviceRoute, change: impl FnOnce(&mut KnownKeyboard)) {
+        let mut keyboards = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        change(keyboards.entry(keyboard.clone()).or_default());
+    }
+
+    fn read<T>(
+        &self,
+        keyboard: &DeviceRoute,
+        find: impl FnOnce(&KnownKeyboard) -> Option<T>,
+    ) -> Option<T> {
+        let keyboards = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        keyboards.get(keyboard).and_then(find)
     }
 }
 
@@ -65,15 +98,14 @@ pub(super) struct UnheardDeparture<'a> {
 
 impl UnheardDeparture<'_> {
     /// The departure of the keyboard, or `None` when it is still here, it
-    /// announces its departures, or its destination is not certain.
+    /// announces its departures, or its destination is not known.
     pub(super) async fn find(self) -> Option<HostSwitchStop> {
         if self.position.announces {
             return None;
         }
         let host = self
             .memory
-            .table(self.keyboard.route())?
-            .only_other_host(self.position.current_host)?;
+            .likely_destination(self.keyboard.route(), self.position.current_host)?;
         if self.keyboard_answers().await {
             return None;
         }

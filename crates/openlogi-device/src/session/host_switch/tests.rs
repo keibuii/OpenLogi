@@ -1674,7 +1674,11 @@ enum WhileArming {
 /// Run a session whose keyboard does `event` while its host key is armed,
 /// with the paired slots known from an earlier session. Returns whether the
 /// mouse was moved to host 1.
-async fn mouse_follows_while_arming(event: WhileArming, paired: [bool; 3]) -> bool {
+async fn mouse_follows_while_arming(
+    event: WhileArming,
+    paired: [bool; 3],
+    last_destination: Option<u8>,
+) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let keyboard = PairedKeyboard {
@@ -1689,6 +1693,9 @@ async fn mouse_follows_while_arming(event: WhileArming, paired: [bool; 3]) -> bo
         name: None,
     });
     memory.remember(&bolt_route(KEYBOARD_SLOT), HostTable(slots.to_vec()));
+    if let Some(host) = last_destination {
+        memory.remember_destination(&bolt_route(KEYBOARD_SLOT), host);
+    }
     let gone = AtomicBool::new(false);
     let session = RunningSession::start_knowing(memory, move |request| {
         if is_request(request, KEYBOARD_SLOT, REPROG_INDEX, 3) {
@@ -1715,30 +1722,64 @@ async fn mouse_follows_while_arming(event: WhileArming, paired: [bool; 3]) -> bo
 /// the mouse stays.
 #[tokio::test]
 async fn a_keyboard_that_leaves_while_it_is_armed_takes_the_mouse_along() {
-    assert!(mouse_follows_while_arming(WhileArming::Leaves, [true, true, false]).await);
+    assert!(mouse_follows_while_arming(WhileArming::Leaves, [true, true, false], None).await);
 }
 
 #[tokio::test]
 async fn an_unheard_departure_with_two_possible_hosts_leaves_the_mouse() {
-    assert!(!mouse_follows_while_arming(WhileArming::Leaves, [true, true, true]).await);
+    assert!(!mouse_follows_while_arming(WhileArming::Leaves, [true, true, true], None).await);
+}
+
+/// Counter-proof: with only the count of paired slots, a slot that keeps an
+/// old pairing leaves the mouse behind.
+#[tokio::test]
+async fn an_unheard_departure_goes_where_the_keyboard_last_went() {
+    assert!(mouse_follows_while_arming(WhileArming::Leaves, [true, true, true], Some(1)).await);
+}
+
+#[test]
+fn the_last_destination_counts_only_as_another_paired_slot() {
+    let keyboard = bolt_route(KEYBOARD_SLOT);
+    let destination = |paired: [bool; 4], last, current| {
+        let memory = super::HostSwitchMemory::default();
+        let slots = paired.map(|paired| super::hosts::HostSlot {
+            empty: !paired,
+            name: None,
+        });
+        memory.remember(&keyboard, HostTable(slots.to_vec()));
+        memory.remember_destination(&keyboard, last);
+        memory.likely_destination(&keyboard, current)
+    };
+    assert_eq!(destination([true, true, true, false], 2, 0), Some(2));
+    assert_eq!(destination([true, true, true, false], 0, 0), None);
+    assert_eq!(destination([true, true, true, false], 3, 0), None);
+    assert_eq!(destination([true, true, true, false], 9, 0), None);
+    assert_eq!(
+        destination([true, false, true, false], 1, 0),
+        Some(2),
+        "the only other paired slot needs no history"
+    );
 }
 
 #[tokio::test]
 async fn a_keyboard_that_fails_to_arm_but_stays_leaves_the_mouse() {
-    assert!(!mouse_follows_while_arming(WhileArming::FailsAndStays, [true, true, false]).await);
+    assert!(
+        !mouse_follows_while_arming(WhileArming::FailsAndStays, [true, true, false], None).await
+    );
 }
 
 /// Counter-proof: without the listener the one arming write stays the only one.
 #[tokio::test]
 async fn a_reconnected_keyboard_has_its_host_keys_armed_again() {
     const WIRELESS_INDEX: u8 = 0x09;
+    let memory = super::HostSwitchMemory::default();
     let keyboard = PairedKeyboard {
         change_host_version: 1,
         announces: false,
         hosts_info: false,
         host_key: Some(HostKey::Divertable),
     };
-    let session = RunningSession::start(move |request| {
+    let session = RunningSession::start_knowing(memory.clone(), move |request| {
         let mut reply = bolt_pair(request, keyboard)?;
         if is_request(request, KEYBOARD_SLOT, 0x00, 0) && request[4..6] == [0x1d, 0x4b] {
             reply[4] = WIRELESS_INDEX;
@@ -1768,6 +1809,13 @@ async fn a_reconnected_keyboard_has_its_host_keys_armed_again() {
     assert!(
         !moves_mouse_to_host_1(&writes),
         "the caller moves the mouse"
+    );
+    let slots = [false; 3].map(|empty| super::hosts::HostSlot { empty, name: None });
+    memory.remember(&bolt_route(KEYBOARD_SLOT), HostTable(slots.to_vec()));
+    assert_eq!(
+        memory.likely_destination(&bolt_route(KEYBOARD_SLOT), 0),
+        Some(1),
+        "the heard switch is remembered"
     );
 }
 

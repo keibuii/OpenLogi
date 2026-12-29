@@ -596,6 +596,11 @@ impl ArmedWatch<'_> {
                 hosts,
             )
             .await;
+            if let HostSwitchStop::Pressed(host) | HostSwitchStop::Departed(host) = stop {
+                self.unheard
+                    .memory
+                    .remember_destination(shared.route(), host);
+            }
             if stop != HostSwitchStop::Reconnected {
                 return if self.controls.is_some() {
                     self.unheard.behind(stop, armed_at).await

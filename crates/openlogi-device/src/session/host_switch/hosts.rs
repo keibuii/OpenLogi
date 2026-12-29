@@ -50,6 +50,11 @@ impl HostTable {
         self.slot(host).and_then(|slot| slot.name.as_deref())
     }
 
+    /// Whether `host` is a slot of the device that it does not report empty.
+    pub(super) fn is_paired_slot(&self, host: u8) -> bool {
+        self.slot(host).is_some_and(|slot| !slot.empty)
+    }
+
     /// The only paired slot other than `current`, if there is exactly one.
     pub(super) fn only_other_host(&self, current: u8) -> Option<u8> {
         let mut others = (0..=u8::MAX)
