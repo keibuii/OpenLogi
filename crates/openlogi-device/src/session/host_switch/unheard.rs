@@ -27,9 +27,11 @@ use super::{HostSwitchStop, hosts::HostTable};
 use crate::{DeviceRoute, SharedChannel};
 
 /// How long after its keys were armed a lost keyboard still counts as one
-/// that left on a press made before that. Inventory needs about a second to
-/// report the loss.
-const UNHEARD_WINDOW: Duration = Duration::from_secs(3);
+/// that left on an unheard press. The firmware can drop a diversion in the
+/// first seconds after a reconnect, and inventory reports the loss only
+/// seconds later. A keyboard that was just used does not fall asleep this
+/// soon.
+const UNHEARD_WINDOW: Duration = Duration::from_secs(15);
 /// How long the keyboard may say nothing to a starting session before it is
 /// asked whether it is here. A request to a keyboard that left fails only
 /// after 5 s. The ping must not overlap a request that is still being

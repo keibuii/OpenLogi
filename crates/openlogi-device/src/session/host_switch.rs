@@ -53,7 +53,7 @@ use openlogi_core::hid::{HidppOperation, WriteError};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use tracing::{debug, info, warn};
 
@@ -134,6 +134,9 @@ const FOLLOWER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const REARM_SETTLE_DELAY: Duration = Duration::from_millis(200);
 /// For lookups that only improve an armed session: presses wait meanwhile.
 const FEATURE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(700);
+/// When, after arming, the diversions are checked: a keyboard that just
+/// reconnected can drop them without a report.
+const DIVERSION_CHECKS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 const REARM_WRITE_TIMEOUT: Duration = Duration::from_millis(700);
 /// A device that left can leave a read unanswered instead of failing it.
 const FOLLOWER_POLL_TIMEOUT: Duration = Duration::from_millis(300);
@@ -671,7 +674,7 @@ impl ArmedWatch<'_> {
     ) -> HostSwitchStop {
         let shared = self.unheard.keyboard;
         loop {
-            let stop = monitor_host_switch(
+            let monitor = monitor_host_switch(
                 shutdown,
                 triggers,
                 self.position,
@@ -679,8 +682,16 @@ impl ArmedWatch<'_> {
                 shared,
                 self.device_io.clone(),
                 hosts,
-            )
-            .await;
+            );
+            let stop = {
+                // Checked aside, because the monitor holds a pressed key.
+                tokio::pin!(monitor);
+                tokio::select! {
+                    biased;
+                    stop = &mut monitor => stop,
+                    () = self.keep_diverted(armed_at) => monitor.await,
+                }
+            };
             if let HostSwitchStop::Pressed(host) | HostSwitchStop::Departed(host) = stop {
                 self.unheard
                     .memory
@@ -707,6 +718,39 @@ impl ArmedWatch<'_> {
             }
             armed_at = Instant::now();
             info!(route = %shared.route(), "keyboard reconnected; host keys armed again");
+        }
+    }
+
+    /// Divert again each key whose diversion the keyboard dropped, at each of
+    /// [`DIVERSION_CHECKS`] after `armed_at`.
+    async fn keep_diverted(&self, armed_at: Instant) {
+        let Some(controls) = self.controls else {
+            return;
+        };
+        let route = self.unheard.keyboard.route();
+        for check in DIVERSION_CHECKS {
+            sleep_until(armed_at + check).await;
+            for control in self.armed {
+                if control.mode != ReportingMode::Diverted || !self.device_io.allows_io() {
+                    continue;
+                }
+                let read = controls.get_cid_reporting(control.cid);
+                match timeout(REARM_WRITE_TIMEOUT, read).await {
+                    Ok(Ok(reporting)) if reporting.diverted => continue,
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        debug!(%route, ?error, "host key diversion could not be checked");
+                        break;
+                    }
+                    Err(_) => {
+                        debug!(%route, "host key diversion check timed out");
+                        break;
+                    }
+                }
+                let divert = controls.divert_cid(control.cid);
+                let restored = matches!(timeout(REARM_WRITE_TIMEOUT, divert).await, Ok(Ok(())));
+                info!(%route, host = control.host, restored, "keyboard dropped a host key diversion");
+            }
         }
     }
 

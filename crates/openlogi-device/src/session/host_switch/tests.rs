@@ -1066,6 +1066,7 @@ struct RunningSession {
     stop: Option<oneshot::Sender<super::HostSwitchStopReason>>,
     incoming: mpsc::UnboundedSender<Vec<u8>>,
     handle: crate::replay::ReplayChannelHandle,
+    registry: ChannelRegistry,
 }
 
 impl RunningSession {
@@ -1088,6 +1089,7 @@ impl RunningSession {
             raw_scripted_channel(raw).await,
         );
         let (stop, stopped) = oneshot::channel();
+        let session_registry = registry.clone();
         let task = tokio::spawn(async move {
             let (_signal, gate) = device_io_channel();
             let pool = ChannelPool::with_backend(ScriptedBackend::new(Vec::new()));
@@ -1096,7 +1098,7 @@ impl RunningSession {
                 &[bolt_route(MOUSE_SLOT)],
                 &session_memory,
                 stopped,
-                &registry,
+                &session_registry,
                 &pool,
                 gate,
             )
@@ -1107,7 +1109,22 @@ impl RunningSession {
             stop: Some(stop),
             incoming,
             handle,
+            registry,
         }
+    }
+
+    /// Publish the receiver without the keyboard, as inventory does once it
+    /// notices that the keyboard left.
+    fn withdraw_keyboard(&self) {
+        let shared = self
+            .registry
+            .lookup(&bolt_route(MOUSE_SLOT))
+            .expect("the mouse is published");
+        self.registry.replace_node(
+            NodeId::from("bolt-receiver".to_owned()),
+            [bolt_route(MOUSE_SLOT)],
+            Arc::clone(shared.channel()),
+        );
     }
 
     /// Ask the session to stop, as the host-switch manager does.
@@ -1898,6 +1915,73 @@ async fn a_reconnected_keyboard_has_its_host_keys_armed_again() {
         Some(1),
         "the heard switch is remembered"
     );
+}
+
+/// The firmware drops the diversion without a reconnect report. Counter-proof:
+/// arming only once leaves the key unarmed for the rest of the session.
+#[tokio::test]
+async fn a_diversion_that_the_keyboard_drops_is_written_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: false,
+        host_key: Some(HostKey::Divertable),
+    };
+    let diverts = AtomicUsize::new(0);
+    let session = RunningSession::start(move |request| {
+        let mut reply = bolt_pair(request, keyboard)?;
+        if is_request(request, KEYBOARD_SLOT, REPROG_INDEX, 3) {
+            diverts.fetch_add(1, Ordering::SeqCst);
+        }
+        // Only the first diversion is dropped.
+        if is_request(request, KEYBOARD_SLOT, REPROG_INDEX, 2) {
+            reply[6] = u8::from(diverts.load(Ordering::SeqCst) > 1);
+        }
+        Some(reply)
+    })
+    .await;
+    session.written(REPROG_INDEX, 3, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    session.written(REPROG_INDEX, 3, 2).await;
+    session.written(REPROG_INDEX, 2, 1).await;
+    session.task.abort();
+}
+
+/// The keyboard leaves 4 s after its keys were armed, and no key was heard.
+/// Counter-proof: a window of 3 s leaves the mouse behind.
+#[tokio::test]
+async fn a_keyboard_lost_seconds_after_arming_takes_the_mouse_along() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let gone = Arc::new(AtomicBool::new(false));
+    let session = RunningSession::start({
+        let gone = Arc::clone(&gone);
+        move |request| {
+            if request[1] == KEYBOARD_SLOT && gone.load(Ordering::SeqCst) {
+                return Some(register_error(request, 0x04));
+            }
+            bolt_pair(request, keyboard)
+        }
+    })
+    .await;
+    session.written(REPROG_INDEX, 3, 1).await;
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    gone.store(true, Ordering::SeqCst);
+    session.withdraw_keyboard();
+    let (outcome, writes) = session.outcome().await;
+    assert!(matches!(
+        outcome,
+        Ok(HostSwitchSessionOutcome::Departed { restore: Some(_) })
+    ));
+    assert!(moves_mouse_to_host_1(&writes));
 }
 
 /// Counter-proof: ending the session on the key for the current host stops it
