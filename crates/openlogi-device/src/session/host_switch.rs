@@ -288,11 +288,10 @@ pub async fn run_host_switch_session(
         }
     };
     let mut hosts = KeyboardHosts::locate(&mut device).await;
-    // Installed before the table is read, so that no rename is missed.
+    // Installed before the table is read below, so that no rename is missed.
     let rename_listener = hosts
         .feature_index()
         .map(|index| listen_for_renames(&channel, keyboard_index, index, trigger_tx.clone()));
-    hosts.read().await;
 
     let ArmedHostKeys {
         armed,
@@ -316,6 +315,16 @@ pub async fn run_host_switch_session(
         }
     };
     drop(trigger_tx);
+    // Read only after the keys are armed: until then a pressed host key takes
+    // the keyboard away unheard, and this read can use up its whole budget on
+    // a keyboard that just came back. A diverted key does not need the table
+    // here, because the switch it asks for reads its own.
+    if !armed
+        .iter()
+        .any(|control| control.mode == ReportingMode::Diverted)
+    {
+        hosts.read().await;
+    }
 
     info!(
         route = %keyboard,
@@ -849,7 +858,13 @@ async fn watch_host_switch(
                         continue;
                     }
                     HostTrigger::Released => {
-                        if let Some(host) = held_host.take() {
+                        // The key for this host moves nothing. Ending the
+                        // session for it would leave the keys unarmed until
+                        // the next one, and a press in that gap takes the
+                        // keyboard away without the linked devices.
+                        if let Some(host) = held_host.take()
+                            && host != position.current_host
+                        {
                             return HostSwitchStop::Pressed(host);
                         }
                         continue;
@@ -1322,6 +1337,10 @@ async fn read_host_controls(
                 mode,
                 original,
             });
+        }
+        // The rest of the table only delays arming: a host has one key.
+        if host_keys.len() == HOST_CONTROL_IDS.len() {
+            break;
         }
     }
     Ok(host_keys)

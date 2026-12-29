@@ -1621,7 +1621,7 @@ async fn a_held_host_key_stays_diverted_until_its_release() {
     // The session hears the rename after the press, and reads the slots again
     // only if the press did not end it.
     session.send(rename_reply());
-    session.written(HOSTS_INFO_INDEX, 1, 6).await;
+    session.written(HOSTS_INFO_INDEX, 1, 3).await;
     assert_eq!(
         reporting_writes(&session.handle.written_reports()).len(),
         1,
@@ -1653,6 +1653,43 @@ async fn a_held_host_key_stays_diverted_until_its_release() {
     );
 }
 
+/// Counter-proof: ending the session on the key for the current host stops it
+/// here, and the keys stay unarmed until a successor scans the keyboard again.
+#[tokio::test]
+async fn the_key_for_the_current_host_keeps_the_session_armed() {
+    // The scripted keyboard is on host 1, the host of its only host key.
+    let keyboard = PairedKeyboard {
+        change_host_version: 2,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let mut session = RunningSession::start(move |request| {
+        let mut reply = bolt_pair(request, keyboard)?;
+        if is_request(request, KEYBOARD_SLOT, CHANGE_HOST_INDEX, 0) {
+            reply[5] = 1;
+        }
+        Some(reply)
+    })
+    .await;
+    session.written(REPROG_INDEX, 3, 1).await;
+    session.send(diverted_report(&[HOST_1_CID]));
+    session.send(diverted_report(&[]));
+    // The rename is heard after the release, and its read shows the release was.
+    session.send(rename_reply());
+    session.written(HOSTS_INFO_INDEX, 1, 3).await;
+    assert!(!session.task.is_finished(), "the keys stay armed");
+
+    session.stop_for(super::HostSwitchStopReason::Graceful);
+    let (outcome, _) = session.outcome().await;
+    assert!(matches!(
+        outcome,
+        Ok(HostSwitchSessionOutcome::Restored {
+            requested_host: None
+        })
+    ));
+}
+
 #[tokio::test]
 async fn a_stop_waits_for_a_held_host_key_before_handing_it_back() {
     // A software request stops the session while a K580's host key is held.
@@ -1676,7 +1713,7 @@ async fn a_stop_waits_for_a_held_host_key_before_handing_it_back() {
     session.send(diverted_report(&[HOST_1_CID]));
     // The rename is heard after the press, and its read shows the press was.
     session.send(rename_reply());
-    session.written(HOSTS_INFO_INDEX, 1, 6).await;
+    session.written(HOSTS_INFO_INDEX, 1, 3).await;
 
     session.stop_for(super::HostSwitchStopReason::Handoff);
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1751,7 +1788,7 @@ async fn a_graceful_stop_restores_a_held_host_key_without_waiting() {
     session.written(REPROG_INDEX, 3, 1).await;
     session.send(diverted_report(&[HOST_1_CID]));
     session.send(rename_reply());
-    session.written(HOSTS_INFO_INDEX, 1, 6).await;
+    session.written(HOSTS_INFO_INDEX, 1, 3).await;
 
     session.stop_for(super::HostSwitchStopReason::Graceful);
     let (outcome, writes) = session.outcome().await;
