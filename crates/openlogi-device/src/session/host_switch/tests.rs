@@ -1737,6 +1737,40 @@ async fn an_unheard_departure_goes_where_the_keyboard_last_went() {
     assert!(mouse_follows_while_arming(WhileArming::Leaves, [true, true, true], Some(1)).await);
 }
 
+/// The keyboard answers the opening ping and then leaves, so the first read
+/// stalls. Counter-proof: waiting for that read moves the mouse only after 5 s.
+#[tokio::test]
+async fn a_keyboard_that_leaves_while_the_session_starts_takes_the_mouse_along() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let memory = super::HostSwitchMemory::default();
+    let slots = [false, false, true].map(|empty| super::hosts::HostSlot { empty, name: None });
+    memory.remember(&bolt_route(KEYBOARD_SLOT), HostTable(slots.to_vec()));
+    memory.remember_current_host(&bolt_route(KEYBOARD_SLOT), 0);
+    let gone = AtomicBool::new(false);
+    let session = RunningSession::start_knowing(memory, move |request| {
+        if is_request(request, KEYBOARD_SLOT, CHANGE_HOST_INDEX, 0) {
+            gone.store(true, Ordering::SeqCst);
+        }
+        if request[1] == KEYBOARD_SLOT && gone.load(Ordering::SeqCst) {
+            // Only a ping is answered with an error; another request stalls.
+            return (request[2] == 0x00).then(|| register_error(request, 0x04));
+        }
+        bolt_pair(request, keyboard)
+    })
+    .await;
+    session.written(CHANGE_HOST_INDEX, 0, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    session.task.abort();
+    assert!(moves_mouse_to_host_1(&session.handle.written_reports()));
+}
+
 #[test]
 fn the_last_destination_counts_only_as_another_paired_slot() {
     let keyboard = bolt_route(KEYBOARD_SLOT);

@@ -11,6 +11,7 @@
 
 use std::{
     collections::HashMap,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -19,15 +20,16 @@ use hidpp::device::Device;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, info};
 
-use super::{HostSwitchStop, KeyboardPosition, hosts::HostTable};
+use super::{HostSwitchStop, hosts::HostTable};
 use crate::{DeviceRoute, SharedChannel};
 
 /// How long after its keys were armed a lost keyboard still counts as one
 /// that left on a press made before that. Inventory needs about a second to
 /// report the loss.
 const UNHEARD_WINDOW: Duration = Duration::from_secs(3);
-/// How long arming may stall before the keyboard is asked whether it is here.
-pub(super) const ARM_STALL: Duration = Duration::from_millis(700);
+/// How often a session that is still starting asks whether the keyboard is
+/// here. A request to a keyboard that left fails only after 5 s.
+const PRESENCE_INTERVAL: Duration = Duration::from_millis(400);
 const PRESENCE_TIMEOUT: Duration = Duration::from_millis(500);
 const PRESENCE_ATTEMPTS: u32 = 2;
 const PRESENCE_RETRY_DELAY: Duration = Duration::from_millis(150);
@@ -40,6 +42,8 @@ pub struct HostSwitchMemory(Arc<Mutex<HashMap<DeviceRoute, KnownKeyboard>>>);
 #[derive(Default)]
 struct KnownKeyboard {
     table: Option<HostTable>,
+    /// This computer's slot, once a session armed the keyboard's keys.
+    current_host: Option<u8>,
     /// The host of the last switch that a session heard.
     last_destination: Option<u8>,
 }
@@ -48,6 +52,14 @@ impl HostSwitchMemory {
     pub(super) fn remember(&self, keyboard: &DeviceRoute, table: HostTable) {
         debug!(route = %keyboard, ?table, "keyboard host slots read");
         self.update(keyboard, |known| known.table = Some(table));
+    }
+
+    pub(super) fn remember_current_host(&self, keyboard: &DeviceRoute, host: u8) {
+        self.update(keyboard, |known| known.current_host = Some(host));
+    }
+
+    pub(super) fn current_host(&self, keyboard: &DeviceRoute) -> Option<u8> {
+        self.read(keyboard, |known| known.current_host)
     }
 
     pub(super) fn remember_destination(&self, keyboard: &DeviceRoute, host: u8) {
@@ -92,25 +104,43 @@ impl HostSwitchMemory {
 #[derive(Clone, Copy)]
 pub(super) struct UnheardDeparture<'a> {
     pub(super) keyboard: &'a SharedChannel,
-    pub(super) position: KeyboardPosition,
+    /// This computer's slot on the keyboard.
+    pub(super) current_host: u8,
     pub(super) memory: &'a HostSwitchMemory,
 }
 
 impl UnheardDeparture<'_> {
-    /// The departure of the keyboard, or `None` when it is still here, it
-    /// announces its departures, or its destination is not known.
-    pub(super) async fn find(self) -> Option<HostSwitchStop> {
-        if self.position.announces {
-            return None;
-        }
+    /// The host that the keyboard left for, or `None` when it is still here
+    /// or its destination is not known. Only a keyboard whose keys a session
+    /// diverted has a known destination.
+    pub(super) async fn find(self) -> Option<u8> {
         let host = self
             .memory
-            .likely_destination(self.keyboard.route(), self.position.current_host)?;
+            .likely_destination(self.keyboard.route(), self.current_host)?;
         if self.keyboard_answers().await {
             return None;
         }
         info!(route = %self.keyboard.route(), host, "keyboard left before its host keys were armed");
-        Some(HostSwitchStop::Departed(host))
+        Some(host)
+    }
+
+    /// Drive `step` of a starting session, or return the host that the
+    /// keyboard left for meanwhile. The caller keeps `step`, so it can still
+    /// finish one that must not be dropped.
+    pub(super) async fn interrupts<T>(
+        self,
+        mut step: Pin<&mut impl Future<Output = T>>,
+    ) -> Result<T, u8> {
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut step => return Ok(done),
+                () = sleep(PRESENCE_INTERVAL) => {}
+            }
+            if let Some(host) = self.find().await {
+                return Err(host);
+            }
+        }
     }
 
     /// `stop`, or the unheard departure behind it when the keyboard was lost
@@ -121,7 +151,7 @@ impl UnheardDeparture<'_> {
             HostSwitchStop::ReceiverSlotGone | HostSwitchStop::ChannelChanged
         );
         if lost && armed_at.elapsed() < UNHEARD_WINDOW {
-            self.find().await.unwrap_or(stop)
+            self.find().await.map_or(stop, HostSwitchStop::Departed)
         } else {
             stop
         }

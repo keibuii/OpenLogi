@@ -74,7 +74,7 @@ pub use restore::{
 };
 
 pub use unheard::HostSwitchMemory;
-use unheard::{ARM_STALL, UnheardDeparture};
+use unheard::UnheardDeparture;
 
 use crate::{
     ChannelPool, ChannelRegistry, DeviceIoGate, DeviceRoute, IoSuspended, SharedChannel,
@@ -132,6 +132,8 @@ const FOLLOWER_REWRITE_DELAY: Duration = Duration::from_millis(500);
 const FOLLOWER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// The firmware may still reset its reporting just after it reconnects.
 const REARM_SETTLE_DELAY: Duration = Duration::from_millis(200);
+/// For lookups that only improve an armed session: presses wait meanwhile.
+const FEATURE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(700);
 const REARM_WRITE_TIMEOUT: Duration = Duration::from_millis(700);
 /// A device that left can leave a read unanswered instead of failing it.
 const FOLLOWER_POLL_TIMEOUT: Duration = Duration::from_millis(300);
@@ -271,7 +273,6 @@ pub async fn run_host_switch_session(
         Device::new(Arc::clone(&channel), keyboard_index),
     )
     .await?;
-    let change_host = ChangeHostOnKeyboard::locate(&mut device).await?;
     let followers = Followers {
         targets,
         registry,
@@ -280,15 +281,23 @@ pub async fn run_host_switch_session(
     };
 
     let (trigger_tx, mut triggers) = mpsc::unbounded_channel();
-    // Installed before every read of the keyboard's state, so that an
-    // announcement made while the session starts is not lost.
-    let announcement_listener = listen_for_announcements(
-        &channel,
-        keyboard_index,
-        change_host.index,
-        trigger_tx.clone(),
-    );
-    let position = match KeyboardPosition::read(&change_host).await {
+    let opening = open_change_host(&mut device, &shared, &trigger_tx);
+    let opened = match memory.current_host(&keyboard) {
+        Some(current_host) => {
+            let unheard = UnheardDeparture {
+                keyboard: &shared,
+                current_host,
+                memory,
+            };
+            match unheard.interrupts(std::pin::pin!(opening)).await {
+                Ok(opened) => opened,
+                Err(host) => return Ok(depart_unheard(unheard, host, None, followers).await),
+            }
+        }
+        None => opening.await,
+    };
+    let (announcement_listener, position) = opened?;
+    let position = match position {
         Ok(position) => position,
         Err(error) => {
             // A keyboard that is leaving stops answering, so the read can
@@ -300,18 +309,20 @@ pub async fn run_host_switch_session(
             return Ok(depart(Departure::new(&shared, None, host), None, followers).await);
         }
     };
-    let mut hosts = KeyboardHosts::locate(&mut device).await;
-    // Installed before the table is read below, so that no rename is missed.
-    let rename_listener = hosts
-        .feature_index()
-        .map(|index| listen_for_renames(&channel, keyboard_index, index, trigger_tx.clone()));
 
     let unheard = UnheardDeparture {
         keyboard: &shared,
-        position,
+        current_host: position.current_host,
         memory,
     };
-    let arming = arm_host_keys(&mut device, &shared, position.announces, &trigger_tx);
+    let mut slots = KeyboardSlots::default();
+    let arming = arm_host_keys(
+        &mut device,
+        &shared,
+        position.announces,
+        &trigger_tx,
+        &mut slots,
+    );
     let arming = match arm_or_follow(arming, unheard, followers).await {
         Arming::Settled(arming) => arming,
         Arming::Departed(outcome) => return Ok(outcome),
@@ -324,16 +335,14 @@ pub async fn run_host_switch_session(
             // fail because of the switch itself. The linked devices still
             // follow a departure that the keyboard queued.
             if let Some(HostSwitchStop::Departed(host)) =
-                queued_departure(&mut triggers, position, &mut hosts)
+                queued_departure(&mut triggers, position, &mut slots.hosts)
             {
                 debug!(route = %keyboard, %error, "host keys failed to arm during a departure");
-                let departure = Departure::new(&shared, hosts.table(), host);
+                let departure = Departure::new(&shared, slots.hosts.table(), host);
                 return Ok(depart(departure, pending, followers).await);
             }
-            if let Some(HostSwitchStop::Departed(host)) = unheard.find().await {
-                let known = memory.table(&keyboard);
-                let departure = Departure::new(&shared, known.as_ref(), host);
-                return Ok(depart(departure, pending, followers).await);
+            if let Some(host) = unheard.find().await {
+                return Ok(depart_unheard(unheard, host, pending, followers).await);
             }
             return Err(rollback_host_switch_start(error, pending, registry, &device_io).await);
         }
@@ -341,10 +350,11 @@ pub async fn run_host_switch_session(
     let session = ArmedSession {
         unheard,
         followers,
+        position,
         device,
-        hosts,
         triggers,
-        listeners: [Some(announcement_listener), rename_listener],
+        slots,
+        announcement_listener,
     };
     Ok(session.run(host_keys, trigger_tx, &mut shutdown).await)
 }
@@ -358,6 +368,30 @@ struct ArmedHostKeys {
     listener: Option<MessageListenerGuard>,
 }
 
+/// The slot table of the keyboard and the listener that keeps it current.
+#[derive(Default)]
+struct KeyboardSlots {
+    hosts: KeyboardHosts,
+    rename_listener: Option<MessageListenerGuard>,
+}
+
+impl KeyboardSlots {
+    /// Locate the table and listen for renames. The table is not read yet, so
+    /// that no rename is missed.
+    async fn locate(
+        &mut self,
+        device: &mut Device,
+        shared: &SharedChannel,
+        triggers: &mpsc::UnboundedSender<HostTrigger>,
+    ) {
+        self.hosts = KeyboardHosts::locate(device).await;
+        self.rename_listener = self.hosts.feature_index().map(|index| {
+            let (channel, keyboard) = (shared.channel(), shared.device_index());
+            listen_for_renames(channel, keyboard, index, triggers.clone())
+        });
+    }
+}
+
 /// Why the host keys could not be armed, and the restoration that a partial
 /// arm left.
 type ArmFailure = (HostSwitchError, Option<PendingHostSwitchRestore>);
@@ -369,13 +403,20 @@ type ArmFailure = (HostSwitchError, Option<PendingHostSwitchRestore>);
 /// that sends their presses to `triggers` is installed in between: the
 /// keyboard reports a key as soon as it applies the write, and no listener
 /// buffers a report that comes before it is installed (#2346).
+///
+/// The slot table is read into `slots` before anything is armed when the
+/// keyboard switches by itself: once it reports a switch it is leaving and
+/// must not be asked. With diverted keys `slots` is left for the armed session.
 async fn arm_host_keys(
     device: &mut Device,
     shared: &SharedChannel,
     announces: bool,
     triggers: &mpsc::UnboundedSender<HostTrigger>,
+    slots: &mut KeyboardSlots,
 ) -> Result<ArmedHostKeys, Box<ArmFailure>> {
     if announces {
+        slots.locate(device, shared, triggers).await;
+        slots.hosts.read().await;
         return Ok(ArmedHostKeys::default());
     }
     let feature = match timed_hidpp(
@@ -385,7 +426,11 @@ async fn arm_host_keys(
     .await
     {
         Ok(Some(feature)) => feature,
-        Ok(None) => return Ok(ArmedHostKeys::default()),
+        Ok(None) => {
+            slots.locate(device, shared, triggers).await;
+            slots.hosts.read().await;
+            return Ok(ArmedHostKeys::default());
+        }
         Err(error) => return Err(Box::new((error, None))),
     };
     let controls = ReprogControlsV4::new(
@@ -396,6 +441,13 @@ async fn arm_host_keys(
     let host_keys = read_host_controls(&controls)
         .await
         .map_err(|error| Box::new((error, None)))?;
+    if !host_keys
+        .iter()
+        .any(|control| control.mode == ReportingMode::Diverted)
+    {
+        slots.locate(device, shared, triggers).await;
+        slots.hosts.read().await;
+    }
     let listener = (!host_keys.is_empty()).then(|| {
         listen_for_host_keys(
             shared.channel(),
@@ -419,6 +471,31 @@ async fn arm_host_keys(
     }
 }
 
+/// Locate `ChangeHost` on the keyboard, listen for its announcements, and
+/// read its position. The listener is installed before every read of the
+/// keyboard's state, so that an announcement made while the session starts is
+/// not lost.
+async fn open_change_host(
+    device: &mut Device,
+    shared: &SharedChannel,
+    triggers: &mpsc::UnboundedSender<HostTrigger>,
+) -> Result<
+    (
+        MessageListenerGuard,
+        Result<KeyboardPosition, HostSwitchError>,
+    ),
+    HostSwitchError,
+> {
+    let change_host = ChangeHostOnKeyboard::locate(device).await?;
+    let listener = listen_for_announcements(
+        shared.channel(),
+        shared.device_index(),
+        change_host.index,
+        triggers.clone(),
+    );
+    Ok((listener, KeyboardPosition::read(&change_host).await))
+}
+
 /// How arming the host keys of a keyboard ended.
 enum Arming {
     /// The keys were armed, or could not be.
@@ -434,14 +511,10 @@ async fn arm_or_follow(
     unheard: UnheardDeparture<'_>,
     followers: Followers<'_>,
 ) -> Arming {
-    tokio::pin!(arming);
-    tokio::select! {
-        biased;
-        armed = &mut arming => return Arming::Settled(armed),
-        () = sleep(ARM_STALL) => {}
-    }
-    let Some(HostSwitchStop::Departed(host)) = unheard.find().await else {
-        return Arming::Settled(arming.await);
+    let mut arming = std::pin::pin!(arming);
+    let host = match unheard.interrupts(arming.as_mut()).await {
+        Ok(armed) => return Arming::Settled(armed),
+        Err(host) => host,
     };
     let shared = unheard.keyboard;
     let known = unheard.memory.table(shared.route());
@@ -469,11 +542,11 @@ async fn arm_or_follow(
 struct ArmedSession<'a> {
     unheard: UnheardDeparture<'a>,
     followers: Followers<'a>,
+    position: KeyboardPosition,
     device: Device,
-    hosts: KeyboardHosts,
     triggers: mpsc::UnboundedReceiver<HostTrigger>,
-    /// The announcement and the rename listener.
-    listeners: [Option<MessageListenerGuard>; 2],
+    slots: KeyboardSlots,
+    announcement_listener: MessageListenerGuard,
 }
 
 impl ArmedSession<'_> {
@@ -493,9 +566,10 @@ impl ArmedSession<'_> {
         } = host_keys;
         let UnheardDeparture {
             keyboard: shared,
-            position,
             memory,
+            ..
         } = self.unheard;
+        let position = self.position;
         let Followers {
             registry,
             device_io,
@@ -505,18 +579,20 @@ impl ArmedSession<'_> {
             .iter()
             .any(|control| control.mode == ReportingMode::Diverted);
         let reconnect_listener = if diverted {
+            memory.remember_current_host(shared.route(), position.current_host);
             listen_for_reconnects(&mut self.device, shared, &trigger_tx).await
         } else {
             None
         };
-        drop(trigger_tx);
-        // Read only after the keys are armed: until then a pressed host key
-        // takes the keyboard away unheard, and this read can use up its whole
-        // budget on a keyboard that just came back. A diverted key does not
-        // need the table here, because the switch it asks for reads its own.
-        if !diverted {
-            self.hosts.read().await;
+        if diverted {
+            // Located only after the keys are armed: until then a pressed host
+            // key takes the keyboard away unheard. The table is read aside
+            // below, because a diverted key does not need it here: the switch
+            // it asks for reads its own.
+            let locate = self.slots.locate(&mut self.device, shared, &trigger_tx);
+            let _ = timeout(FEATURE_LOOKUP_TIMEOUT, locate).await;
         }
+        drop(trigger_tx);
 
         info!(
             route = %shared.route(),
@@ -529,7 +605,7 @@ impl ArmedSession<'_> {
         let controls = controls_index.map(|index| {
             ReprogControlsV4::new(Arc::clone(shared.channel()), shared.device_index(), index)
         });
-        let slots = self.hosts.read_aside();
+        let slots = self.slots.hosts.read_aside();
         let remember = async {
             if diverted && let Some(table) = slots.await {
                 memory.remember(shared.route(), table);
@@ -537,12 +613,18 @@ impl ArmedSession<'_> {
         };
         let watch = ArmedWatch {
             unheard: self.unheard,
+            position,
             registry,
             device_io,
             controls: controls.as_ref(),
             armed: &armed,
         }
-        .run(shutdown, &mut self.triggers, &mut self.hosts, armed_at);
+        .run(
+            shutdown,
+            &mut self.triggers,
+            &mut self.slots.hosts,
+            armed_at,
+        );
         let stop = {
             tokio::pin!(watch, remember);
             tokio::select! {
@@ -551,13 +633,15 @@ impl ArmedSession<'_> {
                 () = &mut remember => watch.await,
             }
         };
-        drop((key_listener, reconnect_listener, self.listeners));
+        drop((key_listener, reconnect_listener));
+        drop((self.slots.rename_listener, self.announcement_listener));
 
         let pending =
             controls_index.and_then(|index| PendingHostSwitchRestore::new(shared, index, armed));
         if let HostSwitchStop::Departed(host) = stop {
             let known = memory.table(shared.route());
-            let departure = Departure::new(shared, self.hosts.table().or(known.as_ref()), host);
+            let departure =
+                Departure::new(shared, self.slots.hosts.table().or(known.as_ref()), host);
             return depart(departure, pending, self.followers).await;
         }
         restore_after(stop, pending, shared, registry, device_io).await
@@ -567,6 +651,7 @@ impl ArmedSession<'_> {
 /// The host keys that a session armed, and what keeping them armed needs.
 struct ArmedWatch<'a> {
     unheard: UnheardDeparture<'a>,
+    position: KeyboardPosition,
     registry: &'a ChannelRegistry,
     device_io: &'a DeviceIoGate,
     controls: Option<&'a ReprogControlsV4>,
@@ -589,7 +674,7 @@ impl ArmedWatch<'_> {
             let stop = monitor_host_switch(
                 shutdown,
                 triggers,
-                self.unheard.position,
+                self.position,
                 self.registry,
                 shared,
                 self.device_io.clone(),
@@ -614,7 +699,11 @@ impl ArmedWatch<'_> {
             if let Err(error) = self.rearm().await {
                 debug!(route = %shared.route(), %error, "host keys failed to arm after a reconnect");
                 let stop = HostSwitchStop::for_current_publication(self.registry, shared);
-                return self.unheard.find().await.unwrap_or(stop);
+                return self
+                    .unheard
+                    .find()
+                    .await
+                    .map_or(stop, HostSwitchStop::Departed);
             }
             armed_at = Instant::now();
             info!(route = %shared.route(), "keyboard reconnected; host keys armed again");
@@ -654,7 +743,11 @@ async fn listen_for_reconnects(
 ) -> Option<MessageListenerGuard> {
     let root = device.root();
     let lookup = root.get_feature(WirelessDeviceStatusFeature::ID);
-    let feature_index = timeout(ARM_STALL, lookup).await.ok()?.ok()??.index;
+    let feature_index = timeout(FEATURE_LOOKUP_TIMEOUT, lookup)
+        .await
+        .ok()?
+        .ok()??
+        .index;
     let keyboard_index = shared.device_index();
     let triggers = triggers.clone();
     Some(
@@ -712,6 +805,18 @@ async fn depart(
     );
     follow_departure(departure, targets, registry, channel_pool, device_io).await;
     departed(shared, pending, registry)
+}
+
+/// [`depart`] for a keyboard that nothing reported leaving for `host`.
+async fn depart_unheard(
+    unheard: UnheardDeparture<'_>,
+    host: u8,
+    pending: Option<PendingHostSwitchRestore>,
+    followers: Followers<'_>,
+) -> HostSwitchSessionOutcome {
+    let known = unheard.memory.table(unheard.keyboard.route());
+    let departure = Departure::new(unheard.keyboard, known.as_ref(), host);
+    depart(departure, pending, followers).await
 }
 
 /// The outcome of a session whose keyboard left, with the restoration of its
