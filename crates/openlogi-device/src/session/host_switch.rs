@@ -52,7 +52,7 @@ use openlogi_core::hid::{HidppOperation, WriteError};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tracing::{debug, info, warn};
 
@@ -117,6 +117,16 @@ const HOSTS_INFO_BUDGET: Duration = Duration::from_millis(500);
 /// follows must fit in the agent's exit deadline; a test in `openlogi-agent`
 /// pins that.
 pub const HELD_KEY_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How often a linked device is told to leave before the keyboard leaves
+/// without it. With [`FOLLOWER_REWRITE_DELAY`] this bounds how long a device
+/// that ignores the switch holds the keyboard back.
+const FOLLOWER_SWITCH_WRITES: u32 = 3;
+/// How long a linked device may keep answering before it is told again.
+const FOLLOWER_REWRITE_DELAY: Duration = Duration::from_millis(500);
+const FOLLOWER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// A device that left can leave a read unanswered instead of failing it.
+const FOLLOWER_POLL_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReportingMode {
@@ -1019,7 +1029,8 @@ async fn follower_channel(
 
 /// Move reachable targets to `host`, then move the keyboard last.
 ///
-/// Returns whether the keyboard actually changed hosts.
+/// The keyboard waits, for a bounded time, until each target has left this
+/// host. Returns whether the keyboard actually changed hosts.
 pub async fn switch_linked_hosts(
     keyboard: &DeviceRoute,
     targets: &[DeviceRoute],
@@ -1054,12 +1065,15 @@ pub async fn switch_linked_hosts(
         )
         .await;
         match prepared {
-            Ok((slot, change)) => match apply_host_change(change).await {
-                Ok(true) => {
-                    info!(route = %target, host = slot, "linked device host switch sent");
+            Ok((slot, change)) => match move_before_keyboard(change).await {
+                Ok(LeadingMove::Left { writes }) => {
+                    info!(route = %target, host = slot, writes, "linked device left for the requested host");
                 }
-                Ok(false) => {
+                Ok(LeadingMove::AlreadyThere) => {
                     debug!(route = %target, host = slot, "linked device already uses the requested host");
+                }
+                Ok(LeadingMove::StillHere) => {
+                    warn!(route = %target, host = slot, "linked device ignored the host switch; the keyboard leaves without it");
                 }
                 Err(error) => {
                     warn!(%error, route = %target, host = slot, "linked device host switch failed");
@@ -1508,6 +1522,46 @@ async fn apply_host_change(change: PreparedHostChange) -> Result<bool, HostSwitc
     )
     .await?;
     Ok(true)
+}
+
+/// What became of a linked device that is moved before its keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeadingMove {
+    /// It stopped answering on this host after this many writes.
+    Left { writes: u32 },
+    /// It already used the requested host, so nothing was written.
+    AlreadyThere,
+    /// It still answers on this host after [`FOLLOWER_SWITCH_WRITES`].
+    StillHere,
+}
+
+/// Apply `change` and wait until the device has left this host, writing again
+/// while it stays.
+///
+/// `setCurrentHost` has no reply, so a write that was sent proves nothing: an
+/// MX Anywhere 2S still answered on this host after the keyboard's own switch
+/// followed its write by 3 ms on one Unifying receiver. Any failed read counts
+/// as gone, because a device that left can only fail to answer.
+async fn move_before_keyboard(change: PreparedHostChange) -> Result<LeadingMove, HostSwitchError> {
+    if !change.required {
+        return Ok(LeadingMove::AlreadyThere);
+    }
+    for writes in 1..=FOLLOWER_SWITCH_WRITES {
+        timed_hidpp(
+            "writing current host",
+            change.feature.set_current_host(change.host),
+        )
+        .await?;
+        let rewrite_at = Instant::now() + FOLLOWER_REWRITE_DELAY;
+        while Instant::now() < rewrite_at {
+            sleep(FOLLOWER_POLL_INTERVAL).await;
+            let read = timeout(FOLLOWER_POLL_TIMEOUT, change.feature.get_host_info()).await;
+            if !matches!(read, Ok(Ok(info)) if info.current_host != change.host) {
+                return Ok(LeadingMove::Left { writes });
+            }
+        }
+    }
+    Ok(LeadingMove::StillHere)
 }
 
 async fn open_channel(

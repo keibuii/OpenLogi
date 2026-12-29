@@ -17,7 +17,8 @@ use super::{
 use crate::ChannelPool;
 use crate::backend::NodeId;
 use crate::channel::scripted::{
-    ScriptedBackend, ScriptedRawHidChannel, feature_error, scripted_channel as raw_scripted_channel,
+    ScriptedBackend, ScriptedRawHidChannel, feature_error, register_error,
+    scripted_channel as raw_scripted_channel,
 };
 use crate::replay::ReplayChannelHandle;
 use crate::reprog_controls::{
@@ -1235,6 +1236,69 @@ fn moves_mouse_to_host_1(writes: &[Vec<u8>]) -> bool {
     writes
         .iter()
         .any(|report| is_request(report, MOUSE_SLOT, MOUSE_CHANGE_HOST_INDEX, 1) && report[4] == 1)
+}
+
+/// Move the mouse of [`bolt_pair`] to host 1 ahead of its keyboard. The mouse
+/// leaves on write number `leaves_on`, or never. Returns what became of it and
+/// how many switches were written.
+async fn move_mouse_ahead(leaves_on: Option<usize>) -> (super::LeadingMove, usize) {
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: false,
+        host_key: None,
+    };
+    let is_switch = |report: &[u8]| is_request(report, MOUSE_SLOT, MOUSE_CHANGE_HOST_INDEX, 1);
+    let switches = std::sync::atomic::AtomicUsize::new(0);
+    let (raw, handle) = ScriptedRawHidChannel::with_dynamic_responder(move |request| {
+        if is_switch(request) {
+            switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return None;
+        }
+        if request[1] == MOUSE_SLOT
+            && leaves_on
+                .is_some_and(|write| switches.load(std::sync::atomic::Ordering::SeqCst) >= write)
+        {
+            // The receiver answers `ConnectFail` for a mouse that is away.
+            return Some(register_error(request, 0x04));
+        }
+        bolt_pair(request, keyboard)
+    });
+    let channel = raw_scripted_channel(raw).await;
+    let change = super::prepare_host_change_on(&channel, MOUSE_SLOT, 1)
+        .await
+        .expect("the mouse is here and has host 1");
+    let moved = super::move_before_keyboard(change)
+        .await
+        .expect("the scripted writes succeed");
+    let written = handle
+        .written_reports()
+        .iter()
+        .filter(|report| is_switch(report))
+        .count();
+    (moved, written)
+}
+
+#[tokio::test]
+async fn a_linked_device_that_leaves_is_told_once() {
+    let (moved, written) = move_mouse_ahead(Some(1)).await;
+    assert_eq!(moved, super::LeadingMove::Left { writes: 1 });
+    assert_eq!(written, 1);
+}
+
+/// Counter-proof: with one write and no check, as before, the mouse stays.
+#[tokio::test]
+async fn a_linked_device_that_ignores_the_first_switch_is_told_again() {
+    let (moved, written) = move_mouse_ahead(Some(2)).await;
+    assert_eq!(moved, super::LeadingMove::Left { writes: 2 });
+    assert_eq!(written, 2);
+}
+
+#[tokio::test]
+async fn a_linked_device_that_never_leaves_does_not_hold_the_keyboard_forever() {
+    let (moved, written) = move_mouse_ahead(None).await;
+    assert_eq!(moved, super::LeadingMove::StillHere);
+    assert_eq!(written, 3);
 }
 
 #[tokio::test]
