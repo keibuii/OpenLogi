@@ -515,7 +515,7 @@ impl HostSwitchManagerState {
             // when the restore lands: that may be after the keyboard left and
             // came back, and would undo the host the user chose since (#2852).
             if let Some(host) = requested_host {
-                debug!(route = %session.link.keyboard, host, "host keys not restored — switch request dropped");
+                warn!(route = %session.link.keyboard, host, "host keys not restored — switch request dropped");
             }
             // A keyboard that is leaving cannot answer a restore write. The
             // first retry waits for it to go, unless inventory changes first.
@@ -801,7 +801,7 @@ async fn run_transition(
         Ok(true) => wait_for_departure(&mut links, &intent.link.keyboard).await,
         Ok(false) => {}
         Err(error) => {
-            debug!(%error, route = %intent.link.keyboard, host = intent.host, "keyboard host switch failed");
+            warn!(%error, route = %intent.link.keyboard, host = intent.host, "keyboard host switch failed");
         }
     }
 }

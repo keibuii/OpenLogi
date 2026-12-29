@@ -1054,19 +1054,25 @@ pub async fn switch_linked_hosts(
         )
         .await;
         match prepared {
-            Ok((slot, change)) => {
-                if let Err(error) = apply_host_change(change).await {
-                    debug!(%error, route = %target, host = slot, "linked device host switch failed");
+            Ok((slot, change)) => match apply_host_change(change).await {
+                Ok(true) => {
+                    info!(route = %target, host = slot, "linked device host switch sent");
                 }
-            }
+                Ok(false) => {
+                    debug!(route = %target, host = slot, "linked device already uses the requested host");
+                }
+                Err(error) => {
+                    warn!(%error, route = %target, host = slot, "linked device host switch failed");
+                }
+            },
             Err(error) => {
-                debug!(%error, route = %target, host, "linked device host switch preparation failed");
+                warn!(%error, route = %target, host, "linked device host switch preparation failed");
             }
         }
     }
     let changed = apply_host_change(keyboard_change).await?;
     if changed {
-        debug!(host, route = %keyboard, "keyboard host switched");
+        info!(host, route = %keyboard, "keyboard host switched");
     }
     Ok(changed)
 }
