@@ -16,8 +16,11 @@ use std::{
     time::Duration,
 };
 
-use hidpp::device::Device;
-use tokio::time::{Instant, sleep, timeout};
+use hidpp::{
+    device::{Device, DeviceError},
+    protocol::v20,
+};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{debug, info};
 
 use super::{HostSwitchStop, hosts::HostTable};
@@ -27,9 +30,11 @@ use crate::{DeviceRoute, SharedChannel};
 /// that left on a press made before that. Inventory needs about a second to
 /// report the loss.
 const UNHEARD_WINDOW: Duration = Duration::from_secs(3);
-/// How often a session that is still starting asks whether the keyboard is
-/// here. A request to a keyboard that left fails only after 5 s.
-const PRESENCE_INTERVAL: Duration = Duration::from_millis(400);
+/// How long the keyboard may say nothing to a starting session before it is
+/// asked whether it is here. A request to a keyboard that left fails only
+/// after 5 s. The ping must not overlap a request that is still being
+/// answered: the receiver was seen to stop answering altogether after that.
+const START_STALL: Duration = Duration::from_millis(700);
 const PRESENCE_TIMEOUT: Duration = Duration::from_millis(500);
 const PRESENCE_ATTEMPTS: u32 = 2;
 const PRESENCE_RETRY_DELAY: Duration = Duration::from_millis(150);
@@ -117,7 +122,7 @@ impl UnheardDeparture<'_> {
         let host = self
             .memory
             .likely_destination(self.keyboard.route(), self.current_host)?;
-        if self.keyboard_answers().await {
+        if !self.keyboard_is_gone().await {
             return None;
         }
         info!(route = %self.keyboard.route(), host, "keyboard left before its host keys were armed");
@@ -131,15 +136,32 @@ impl UnheardDeparture<'_> {
         self,
         mut step: Pin<&mut impl Future<Output = T>>,
     ) -> Result<T, u8> {
+        let heard = Arc::new(Mutex::new(Instant::now()));
+        let _listener = self.keyboard.channel().add_msg_listener_guarded({
+            let heard = Arc::clone(&heard);
+            let keyboard = self.keyboard.device_index();
+            move |message, _| {
+                if v20::Message::from(message).header().device_index == keyboard {
+                    *heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                }
+            }
+        });
+        let last_heard = || *heard.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut asked = Instant::now();
         loop {
+            let stalled = last_heard().max(asked) + START_STALL;
             tokio::select! {
                 biased;
                 done = &mut step => return Ok(done),
-                () = sleep(PRESENCE_INTERVAL) => {}
+                () = sleep_until(stalled) => {}
+            }
+            if last_heard() + START_STALL > Instant::now() {
+                continue;
             }
             if let Some(host) = self.find().await {
                 return Err(host);
             }
+            asked = Instant::now();
         }
     }
 
@@ -157,19 +179,31 @@ impl UnheardDeparture<'_> {
         }
     }
 
-    async fn keyboard_answers(self) -> bool {
+    /// Whether the receiver reports that the keyboard is not connected. An
+    /// unanswered ping proves nothing: a receiver that is stuck leaves every
+    /// request unanswered while the keyboard is still here.
+    async fn keyboard_is_gone(self) -> bool {
         for attempt in 1..=PRESENCE_ATTEMPTS {
             let ping = Device::new(
                 Arc::clone(self.keyboard.channel()),
                 self.keyboard.device_index(),
             );
-            if matches!(timeout(PRESENCE_TIMEOUT, ping).await, Ok(Ok(_))) {
-                return true;
+            match timeout(PRESENCE_TIMEOUT, ping).await {
+                Ok(Err(DeviceError::DeviceNotFound)) => {}
+                Ok(Ok(_)) => return false,
+                Ok(Err(error)) => {
+                    debug!(route = %self.keyboard.route(), %error, "keyboard presence unknown");
+                    return false;
+                }
+                Err(_) => {
+                    debug!(route = %self.keyboard.route(), "keyboard presence unknown; ping unanswered");
+                    return false;
+                }
             }
             if attempt < PRESENCE_ATTEMPTS {
                 sleep(PRESENCE_RETRY_DELAY).await;
             }
         }
-        false
+        true
     }
 }

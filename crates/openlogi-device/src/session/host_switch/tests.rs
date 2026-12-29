@@ -1669,6 +1669,8 @@ enum WhileArming {
     Leaves,
     /// It fails the write, and still answers everything else.
     FailsAndStays,
+    /// It stops answering, and the receiver does not report it gone.
+    FallsSilent,
 }
 
 /// Run a session whose keyboard does `event` while its host key is armed,
@@ -1700,12 +1702,14 @@ async fn mouse_follows_while_arming(
     let session = RunningSession::start_knowing(memory, move |request| {
         if is_request(request, KEYBOARD_SLOT, REPROG_INDEX, 3) {
             match event {
-                WhileArming::Leaves => gone.store(true, Ordering::SeqCst),
+                WhileArming::Leaves | WhileArming::FallsSilent => {
+                    gone.store(true, Ordering::SeqCst);
+                }
                 WhileArming::FailsAndStays => return Some(feature_error(request, HW_ERROR)),
             }
         }
         if request[1] == KEYBOARD_SLOT && gone.load(Ordering::SeqCst) {
-            return Some(register_error(request, 0x04));
+            return matches!(event, WhileArming::Leaves).then(|| register_error(request, 0x04));
         }
         bolt_pair(request, keyboard)
     })
@@ -1713,7 +1717,11 @@ async fn mouse_follows_while_arming(
     // The stalled arm waits longer than this for the keyboard that left, but
     // the mouse must not wait for it.
     session.written(REPROG_INDEX, 3, 1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let wait = match event {
+        WhileArming::Leaves | WhileArming::FailsAndStays => 1500,
+        WhileArming::FallsSilent => 3000,
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
     session.task.abort();
     moves_mouse_to_host_1(&session.handle.written_reports())
 }
@@ -1735,6 +1743,45 @@ async fn an_unheard_departure_with_two_possible_hosts_leaves_the_mouse() {
 #[tokio::test]
 async fn an_unheard_departure_goes_where_the_keyboard_last_went() {
     assert!(mouse_follows_while_arming(WhileArming::Leaves, [true, true, true], Some(1)).await);
+}
+
+/// Counter-proof: counting an unanswered ping as a departure moves the mouse
+/// away from a keyboard that is still here.
+#[tokio::test]
+async fn a_keyboard_that_falls_silent_while_it_is_armed_leaves_the_mouse() {
+    assert!(!mouse_follows_while_arming(WhileArming::FallsSilent, [true, true, false], None).await);
+}
+
+/// Every answer is slow, so the start takes long without ever stalling.
+/// Counter-proof: timing the whole start sends a ping between its requests.
+#[tokio::test]
+async fn a_slow_start_is_not_interrupted_by_pings() {
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let memory = super::HostSwitchMemory::default();
+    let slots = [false, false, true].map(|empty| super::hosts::HostSlot { empty, name: None });
+    memory.remember(&bolt_route(KEYBOARD_SLOT), HostTable(slots.to_vec()));
+    memory.remember_current_host(&bolt_route(KEYBOARD_SLOT), 0);
+    let session = RunningSession::start_knowing(memory, move |request| {
+        if request[1] == KEYBOARD_SLOT {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        bolt_pair(request, keyboard)
+    })
+    .await;
+    session.written(REPROG_INDEX, 3, 1).await;
+    session.task.abort();
+    let pings = session
+        .handle
+        .written_reports()
+        .iter()
+        .filter(|report| is_request(report, KEYBOARD_SLOT, 0x00, 1))
+        .count();
+    assert_eq!(pings, 1, "only the ping that opens the keyboard");
 }
 
 /// The keyboard answers the opening ping and then leaves, so the first read
