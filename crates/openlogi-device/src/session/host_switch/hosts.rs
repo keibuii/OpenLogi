@@ -50,6 +50,18 @@ impl HostTable {
         self.slot(host).and_then(|slot| slot.name.as_deref())
     }
 
+    /// The only paired slot other than `current`, if there is exactly one.
+    pub(super) fn only_other_host(&self, current: u8) -> Option<u8> {
+        let mut others = (0..=u8::MAX)
+            .zip(&self.0)
+            .filter(|(host, slot)| *host != current && !slot.empty)
+            .map(|(host, _)| host);
+        match (others.next(), others.next()) {
+            (Some(host), None) => Some(host),
+            _ => None,
+        }
+    }
+
     /// The slots, other than empty ones, that store `name`.
     fn hosts_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u8> + 'a {
         (0..=u8::MAX)
@@ -133,6 +145,16 @@ impl KeyboardHosts {
     /// The `HostsInfo` index, when the keyboard has the feature.
     pub(super) fn feature_index(&self) -> Option<u8> {
         self.feature.as_ref().map(|(index, _)| *index)
+    }
+
+    /// Read a table for a caller that must not wait for it here. The table
+    /// of `self` stays as it is.
+    pub(super) fn read_aside(&self) -> impl Future<Output = Option<HostTable>> + use<> {
+        let feature = self
+            .feature
+            .as_ref()
+            .map(|(_, feature)| Arc::clone(feature));
+        async move { read_table(&*feature?).await }
     }
 
     /// The table from the last read.

@@ -548,7 +548,7 @@ fn armed_control() -> ArmedControl {
         cid: 0x00d3,
         host: 0,
         mode: ReportingMode::Diverted,
-        original: noisy_reporting(),
+        original: Some(noisy_reporting()),
     }
 }
 
@@ -665,7 +665,7 @@ fn analytics_event_selects_the_matching_host() {
         cid: 0x00d3,
         host: 2,
         mode: ReportingMode::Analytics,
-        original: noisy_reporting(),
+        original: Some(noisy_reporting()),
     }];
     let mut events = [AnalyticsKeyEvent::default(); 5];
     events[0] = AnalyticsKeyEvent {
@@ -684,7 +684,7 @@ fn a_key_event_counts_only_for_the_mode_its_control_was_armed_in() {
         cid: 0x00d3,
         host: 2,
         mode,
-        original: noisy_reporting(),
+        original: Some(noisy_reporting()),
     };
     let mut analytics = [AnalyticsKeyEvent::default(); 5];
     analytics[0] = AnalyticsKeyEvent {
@@ -722,7 +722,7 @@ fn a_diverted_report_without_a_host_key_releases_it() {
         cid: 0x00d3,
         host: 2,
         mode,
-        original: noisy_reporting(),
+        original: Some(noisy_reporting()),
     };
     let another_key_held = ReprogControlsEvent::DivertedButtons([
         ControlId(0x00c3),
@@ -857,11 +857,11 @@ fn diverted_cleanup_lands_on_native_even_when_found_diverted() {
         cid: 0x00d3,
         host: 2,
         mode: ReportingMode::Diverted,
-        original: CidReporting {
+        original: Some(CidReporting {
             diverted: true,
             raw_xy: true,
             ..noisy_reporting()
-        },
+        }),
     });
 
     assert_eq!(change.diverted, Some(false));
@@ -877,10 +877,10 @@ fn analytics_cleanup_restores_the_original_analytics_bit() {
         cid: 0x00d3,
         host: 2,
         mode: ReportingMode::Analytics,
-        original: CidReporting {
+        original: Some(CidReporting {
             analytics_key_events: true,
             ..noisy_reporting()
-        },
+        }),
     });
 
     assert_eq!(change.analytics_key_events, Some(true));
@@ -1071,6 +1071,14 @@ struct RunningSession {
 impl RunningSession {
     /// Spawn the session. It runs once the test yields.
     async fn start(responder: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static) -> Self {
+        Self::start_knowing(super::HostSwitchMemory::default(), responder).await
+    }
+
+    /// [`Self::start`] with what earlier sessions learned.
+    async fn start_knowing(
+        session_memory: super::HostSwitchMemory,
+        responder: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
         let (raw, handle) = ScriptedRawHidChannel::with_dynamic_responder(responder);
         let incoming = raw.incoming_sender();
         let registry = ChannelRegistry::default();
@@ -1086,6 +1094,7 @@ impl RunningSession {
             run_host_switch_session(
                 bolt_route(KEYBOARD_SLOT),
                 &[bolt_route(MOUSE_SLOT)],
+                &session_memory,
                 stopped,
                 &registry,
                 &pool,
@@ -1621,7 +1630,7 @@ async fn a_held_host_key_stays_diverted_until_its_release() {
     // The session hears the rename after the press, and reads the slots again
     // only if the press did not end it.
     session.send(rename_reply());
-    session.written(HOSTS_INFO_INDEX, 1, 3).await;
+    session.written(HOSTS_INFO_INDEX, 1, 6).await;
     assert_eq!(
         reporting_writes(&session.handle.written_reports()).len(),
         1,
@@ -1653,6 +1662,115 @@ async fn a_held_host_key_stays_diverted_until_its_release() {
     );
 }
 
+/// What [`bolt_pair`]'s keyboard does once its host key is being armed.
+#[derive(Clone, Copy)]
+enum WhileArming {
+    /// It left for another host: the receiver answers `ConnectFail` for it.
+    Leaves,
+    /// It fails the write, and still answers everything else.
+    FailsAndStays,
+}
+
+/// Run a session whose keyboard does `event` while its host key is armed,
+/// with the paired slots known from an earlier session. Returns whether the
+/// mouse was moved to host 1.
+async fn mouse_follows_while_arming(event: WhileArming, paired: [bool; 3]) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let memory = super::HostSwitchMemory::default();
+    let slots = paired.map(|paired| super::hosts::HostSlot {
+        empty: !paired,
+        name: None,
+    });
+    memory.remember(&bolt_route(KEYBOARD_SLOT), HostTable(slots.to_vec()));
+    let gone = AtomicBool::new(false);
+    let session = RunningSession::start_knowing(memory, move |request| {
+        if is_request(request, KEYBOARD_SLOT, REPROG_INDEX, 3) {
+            match event {
+                WhileArming::Leaves => gone.store(true, Ordering::SeqCst),
+                WhileArming::FailsAndStays => return Some(feature_error(request, HW_ERROR)),
+            }
+        }
+        if request[1] == KEYBOARD_SLOT && gone.load(Ordering::SeqCst) {
+            return Some(register_error(request, 0x04));
+        }
+        bolt_pair(request, keyboard)
+    })
+    .await;
+    // The stalled arm waits longer than this for the keyboard that left, but
+    // the mouse must not wait for it.
+    session.written(REPROG_INDEX, 3, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    session.task.abort();
+    moves_mouse_to_host_1(&session.handle.written_reports())
+}
+
+/// Counter-proof: without the inference the session only fails to arm, and
+/// the mouse stays.
+#[tokio::test]
+async fn a_keyboard_that_leaves_while_it_is_armed_takes_the_mouse_along() {
+    assert!(mouse_follows_while_arming(WhileArming::Leaves, [true, true, false]).await);
+}
+
+#[tokio::test]
+async fn an_unheard_departure_with_two_possible_hosts_leaves_the_mouse() {
+    assert!(!mouse_follows_while_arming(WhileArming::Leaves, [true, true, true]).await);
+}
+
+#[tokio::test]
+async fn a_keyboard_that_fails_to_arm_but_stays_leaves_the_mouse() {
+    assert!(!mouse_follows_while_arming(WhileArming::FailsAndStays, [true, true, false]).await);
+}
+
+/// Counter-proof: without the listener the one arming write stays the only one.
+#[tokio::test]
+async fn a_reconnected_keyboard_has_its_host_keys_armed_again() {
+    const WIRELESS_INDEX: u8 = 0x09;
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: false,
+        host_key: Some(HostKey::Divertable),
+    };
+    let session = RunningSession::start(move |request| {
+        let mut reply = bolt_pair(request, keyboard)?;
+        if is_request(request, KEYBOARD_SLOT, 0x00, 0) && request[4..6] == [0x1d, 0x4b] {
+            reply[4] = WIRELESS_INDEX;
+        }
+        Some(reply)
+    })
+    .await;
+    // The last read before the session watches: the lookup of `0x1d4b`.
+    session.written(REPROG_INDEX, 3, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let mut broadcast = vec![0; 20];
+    broadcast[..7].copy_from_slice(&[0x11, KEYBOARD_SLOT, WIRELESS_INDEX, 0, 1, 1, 1]);
+    session.send(broadcast);
+    session.written(REPROG_INDEX, 3, 3).await;
+    session.send(diverted_report(&[HOST_1_CID]));
+    session.send(diverted_report(&[]));
+    let (outcome, writes) = session.outcome().await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(HostSwitchSessionOutcome::Restored {
+                requested_host: Some(1)
+            })
+        ),
+        "the armed key still switches"
+    );
+    assert!(
+        !moves_mouse_to_host_1(&writes),
+        "the caller moves the mouse"
+    );
+}
+
 /// Counter-proof: ending the session on the key for the current host stops it
 /// here, and the keys stay unarmed until a successor scans the keyboard again.
 #[tokio::test]
@@ -1677,7 +1795,7 @@ async fn the_key_for_the_current_host_keeps_the_session_armed() {
     session.send(diverted_report(&[]));
     // The rename is heard after the release, and its read shows the release was.
     session.send(rename_reply());
-    session.written(HOSTS_INFO_INDEX, 1, 3).await;
+    session.written(HOSTS_INFO_INDEX, 1, 6).await;
     assert!(!session.task.is_finished(), "the keys stay armed");
 
     session.stop_for(super::HostSwitchStopReason::Graceful);
@@ -1713,7 +1831,7 @@ async fn a_stop_waits_for_a_held_host_key_before_handing_it_back() {
     session.send(diverted_report(&[HOST_1_CID]));
     // The rename is heard after the press, and its read shows the press was.
     session.send(rename_reply());
-    session.written(HOSTS_INFO_INDEX, 1, 3).await;
+    session.written(HOSTS_INFO_INDEX, 1, 6).await;
 
     session.stop_for(super::HostSwitchStopReason::Handoff);
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1788,7 +1906,7 @@ async fn a_graceful_stop_restores_a_held_host_key_without_waiting() {
     session.written(REPROG_INDEX, 3, 1).await;
     session.send(diverted_report(&[HOST_1_CID]));
     session.send(rename_reply());
-    session.written(HOSTS_INFO_INDEX, 1, 3).await;
+    session.written(HOSTS_INFO_INDEX, 1, 6).await;
 
     session.stop_for(super::HostSwitchStopReason::Graceful);
     let (outcome, writes) = session.outcome().await;
@@ -1854,12 +1972,12 @@ async fn an_offline_receiver_slot_keeps_a_queued_departure_but_drops_a_press() {
         (HostTrigger::Reported(1), HostSwitchStop::Departed(1)),
         (HostTrigger::Pressed(1), HostSwitchStop::ReceiverSlotGone),
     ] {
-        let (_shutdown_tx, shutdown) = oneshot::channel();
+        let (_shutdown_tx, mut shutdown) = oneshot::channel();
         let (triggers_tx, mut triggers) = mpsc::unbounded_channel();
         triggers_tx.send(trigger).unwrap();
         let (_signal, gate) = device_io_channel();
         let stop = monitor_host_switch(
-            shutdown,
+            &mut shutdown,
             &mut triggers,
             position,
             &registry,

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use openlogi_hid::{
-    ChannelPool, ChannelRegistry, DeviceIoGate, DeviceRoute, HostSwitchFollowUp,
+    ChannelPool, ChannelRegistry, DeviceIoGate, DeviceRoute, HostSwitchFollowUp, HostSwitchMemory,
     HostSwitchRestoreOutcome, HostSwitchStopReason, PendingHostSwitchRestore,
     run_host_switch_session, switch_linked_hosts,
 };
@@ -255,6 +255,7 @@ struct SessionServices {
     receiver_access: ReceiverAccess,
     device_io: DeviceIoGate,
     events: mpsc::UnboundedSender<ManagerEvent>,
+    memory: HostSwitchMemory,
 }
 
 struct HostSwitchManagerState {
@@ -595,6 +596,7 @@ async fn manage(context: HostSwitchManagerContext) -> ManagerCompletion {
         receiver_access,
         device_io: device_io.clone(),
         events,
+        memory: HostSwitchMemory::default(),
     };
     let mut state = HostSwitchManagerState::new();
     let mut terminal = false;
@@ -707,12 +709,14 @@ fn spawn_session(
     let channel_pool = services.channel_pool.clone();
     let device_io = services.device_io.clone();
     let events = services.events.clone();
+    let memory = services.memory.clone();
     tokio::spawn(async move {
         let task = tokio::spawn(async move {
             let _receiver_lease = receiver_lease;
             match run_host_switch_session(
                 session_link.keyboard.clone(),
                 &session_link.targets,
+                &memory,
                 stop_rx,
                 &registry,
                 &channel_pool,
@@ -1269,6 +1273,7 @@ mod tests {
             receiver_access: access.clone(),
             device_io: gate,
             events,
+            memory: HostSwitchMemory::default(),
         };
         let _session = spawn_session(
             link(2),
@@ -1337,6 +1342,7 @@ mod tests {
             receiver_access: ReceiverAccess::default(),
             device_io: gate,
             events,
+            memory: HostSwitchMemory::default(),
         }
     }
 

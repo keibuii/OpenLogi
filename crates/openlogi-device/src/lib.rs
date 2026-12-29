@@ -64,7 +64,7 @@ pub use session::gesture::{
 };
 pub use session::host_switch::{
     FollowerLink, FollowerRelease, HELD_KEY_RELEASE_TIMEOUT, HostSwitchError, HostSwitchFollowUp,
-    HostSwitchRestoreOutcome, HostSwitchSessionFailure, HostSwitchSessionOutcome,
+    HostSwitchMemory, HostSwitchRestoreOutcome, HostSwitchSessionFailure, HostSwitchSessionOutcome,
     HostSwitchStopReason, LeadCookie, PendingHostSwitchRestore, PrepareHostSwitchError,
     PreparedHostSwitch, link_follower_cookies_on, prepare_host_switch, prepare_host_switch_on,
     release_follower_cookies_on, run_host_switch_session, switch_host_on, switch_host_on_unit,
