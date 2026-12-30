@@ -13,6 +13,14 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          Version to build at, for example 0.9.1-beta.1001. Number a fork's
+          betas from 1001: upstream's count the commits since its last stable
+          release. Empty builds at the workspace version.
+        type: string
+        default: ""
 
 concurrency:
   group: fork-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -77,9 +85,49 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo test --workspace --no-fail-fast ${{ matrix.args }}
 
+  # The version the installers report. A release's comes from its tag, a build
+  # started by hand takes the input. It is stamped into the build only, so the
+  # manifests keep upstream's version.
+  version:
+    name: version
+    if: ${{ github.repository != 'AprilNEA/OpenLogi' && contains(fromJSON('["release", "workflow_dispatch"]'), github.event_name) }}
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build_version: ${{ steps.version.outputs.build_version }}
+      label: ${{ steps.version.outputs.label }}
+    steps:
+      - uses: actions/checkout@v7
+      # The build version is numeric, for CFBundleVersion and the MSI. A beta's
+      # is the stable release it follows plus its number, as upstream's
+      # `release version` prints it; that command also requires the number to be
+      # the commit count, which a fork's is not.
+      - id: version
+        env:
+          REQUESTED: ${{ github.event.release.tag_name || inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${REQUESTED#v}"
+          base=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ -z "$version" ]; then
+            build=""
+          elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            build="$version"
+          elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.([1-9][0-9]*)$ ]]; then
+            build="$base.${BASH_REMATCH[1]}"
+          else
+            echo "::error::$REQUESTED is not X.Y.Z or X.Y.Z-beta.N" >&2
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "build_version=$build"
+            echo "label=${version:-$base}"
+          } | tee -a "$GITHUB_OUTPUT"
+
   build-macos:
     name: macOS DMG (${{ matrix.arch }})
-    if: ${{ github.repository != 'AprilNEA/OpenLogi' && contains(fromJSON('["release", "workflow_dispatch"]'), github.event_name) }}
+    needs: version
     # Apple Silicon compiles both slices, and this image carries the Xcode 26
     # that the app icon needs.
     runs-on: macos-26
@@ -114,7 +162,15 @@ jobs:
           echo "OPENLOGI_DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
       - name: Install packaging tools
         run: brew install librsvg create-dmg cargo-bundle
+      - name: Stamp the version
+        if: ${{ needs.version.outputs.version }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: cargo run -q -p xtask -- release stamp-version --version "$VERSION"
       - name: Build and package OpenLogi
+        env:
+          OPENLOGI_BUILD_VERSION: ${{ needs.version.outputs.build_version }}
         run: cargo run -p xtask -- macos package --target ${{ matrix.target }}
       - name: Verify bundled architectures
         env:
@@ -131,15 +187,21 @@ jobs:
             echo "$binary: $archs"
             test "$archs" = "$EXPECTED_ARCH"
           done
+      - name: Name the DMG
+        env:
+          LABEL: ${{ needs.version.outputs.label }}
+        run: |
+          mkdir -p dist
+          cp target/release/OpenLogi.dmg "dist/OpenLogi-$LABEL-macos-${{ matrix.arch }}.dmg"
       - uses: actions/upload-artifact@v7
         with:
           name: OpenLogi-macos-${{ matrix.arch }}
-          path: target/release/OpenLogi.dmg
+          path: dist/*.dmg
           if-no-files-found: error
 
   build-windows:
     name: Windows ZIP and MSI (x86_64)
-    if: ${{ github.repository != 'AprilNEA/OpenLogi' && contains(fromJSON('["release", "workflow_dispatch"]'), github.event_name) }}
+    needs: version
     runs-on: windows-2022
     timeout-minutes: 120
     env:
@@ -147,6 +209,7 @@ jobs:
       # explicit --target keeps the flag off host build scripts.
       RUSTFLAGS: -C target-feature=+crt-static
       TARGET: x86_64-pc-windows-msvc
+      LABEL: ${{ needs.version.outputs.label }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -155,6 +218,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Stamp the version
+        if: ${{ needs.version.outputs.version }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: cargo run -q -p xtask -- release stamp-version --version "$VERSION"
       - name: Build OpenLogi executables
         shell: bash
         run: cargo build --release -p openlogi-desktop -p openlogi-overlay -p openlogi-agent -p openlogi --target "$TARGET"
@@ -170,7 +239,7 @@ jobs:
           Copy-Item "$release\openlogi-agent.exe" stage\openlogi-agent.exe
           Copy-Item "$release\openlogi.exe" stage\bin\openlogi.exe
           Copy-Item packaging\windows\openlogi-installation.json stage\openlogi-installation.json
-          Compress-Archive -Path stage\* -DestinationPath dist\OpenLogi-windows-x86_64.zip
+          Compress-Archive -Path stage\* -DestinationPath "dist\OpenLogi-$env:LABEL-windows-x86_64.zip"
       # Uploaded before the MSI is built, so a WiX failure still leaves a build
       # to test.
       - uses: actions/upload-artifact@v7
@@ -189,18 +258,20 @@ jobs:
           wix extension add --global WixToolset.Util.wixext/6.0.2
       - name: Build the MSI
         shell: pwsh
+        env:
+          BUILD_VERSION: ${{ needs.version.outputs.build_version || '0.0.0' }}
         run: |
           $stage = (Resolve-Path stage).Path
           wix build packaging\windows\OpenLogi.wxs `
             -ext WixToolset.UI.wixext `
             -ext WixToolset.Util.wixext `
             -arch x64 `
-            -d Version=0.0.0 `
+            -d Version="$env:BUILD_VERSION" `
             -d ExeFile="$stage\OpenLogi.exe" `
             -d AgentExeFile="$stage\openlogi-agent.exe" `
             -d OverlayExeFile="$stage\openlogi-overlay.exe" `
             -d CliExeFile="$stage\bin\openlogi.exe" `
-            -o dist\OpenLogi-windows-x86_64.msi
+            -o "dist\OpenLogi-$env:LABEL-windows-x86_64.msi"
       - uses: actions/upload-artifact@v7
         with:
           name: OpenLogi-windows-x86_64-msi
