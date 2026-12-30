@@ -1,0 +1,205 @@
+name: Fork CI
+
+# Checks and unsigned installers for macOS and Windows on GitHub-hosted
+# runners. `ci.yml` and `build.yml` run on Namespace runners that only the
+# upstream repository has, so on a fork their jobs wait in the queue and never
+# start. The commands match those two files; signing, betas and Linux are left
+# out.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: fork-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  clippy:
+    name: clippy (${{ matrix.os }})
+    if: ${{ github.repository != 'AprilNEA/OpenLogi' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos
+            runner: macos-26
+          - os: windows
+            runner: windows-2022
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: tests (${{ matrix.os }})
+    if: ${{ github.repository != 'AprilNEA/OpenLogi' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos
+            runner: macos-26
+            args: --all-targets
+          # The desktop crate's tests run on macOS only, as in `ci.yml`.
+          - os: windows
+            runner: windows-2022
+            args: --exclude openlogi-desktop
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo test --workspace --no-fail-fast ${{ matrix.args }}
+
+  build-macos:
+    name: macOS DMG (${{ matrix.arch }})
+    if: ${{ github.repository != 'AprilNEA/OpenLogi' }}
+    # Apple Silicon compiles both slices, and this image carries the Xcode 26
+    # that the app icon needs.
+    runs-on: macos-26
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Select Xcode 26
+        run: |
+          xcode=$(printf '%s\n' /Applications/Xcode_26*.app | sort -V | tail -1)
+          if [ ! -d "$xcode" ]; then
+            echo "No Xcode 26 on this runner; the app icon cannot be compiled." >&2
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          echo "OPENLOGI_DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+      - name: Install packaging tools
+        run: brew install librsvg create-dmg cargo-bundle
+      - name: Build and package OpenLogi
+        run: cargo run -p xtask -- macos package --target ${{ matrix.target }}
+      - name: Verify bundled architectures
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          app="target/release/bundle/osx/OpenLogi.app"
+          for binary in \
+            "$app/Contents/MacOS/openlogi-desktop" \
+            "$app/Contents/MacOS/openlogi" \
+            "$app/Contents/Library/LoginItems/OpenLogi Agent.app/Contents/MacOS/openlogi-agent" \
+            "$app/Contents/Library/LoginItems/OpenLogi Overlay.app/Contents/MacOS/openlogi-overlay"; do
+            archs=$(lipo -archs "$binary")
+            echo "$binary: $archs"
+            test "$archs" = "$EXPECTED_ARCH"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenLogi-macos-${{ matrix.arch }}
+          path: target/release/OpenLogi.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows ZIP and MSI (x86_64)
+    if: ${{ github.repository != 'AprilNEA/OpenLogi' }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      # Static CRT, so the executables need no VC++ Redistributable. The
+      # explicit --target keeps the flag off host build scripts.
+      RUSTFLAGS: -C target-feature=+crt-static
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Build OpenLogi executables
+        shell: bash
+        run: cargo build --release -p openlogi-desktop -p openlogi-overlay -p openlogi-agent -p openlogi --target "$TARGET"
+      # The CLI goes in `bin\`: Windows paths ignore case, so beside the GUI
+      # `openlogi.exe` would overwrite `OpenLogi.exe`.
+      - name: Stage the portable ZIP
+        shell: pwsh
+        run: |
+          $release = "target\$env:TARGET\release"
+          New-Item -ItemType Directory -Force -Path dist, stage\bin | Out-Null
+          Copy-Item "$release\openlogi-desktop.exe" stage\OpenLogi.exe
+          Copy-Item "$release\openlogi-overlay.exe" stage\openlogi-overlay.exe
+          Copy-Item "$release\openlogi-agent.exe" stage\openlogi-agent.exe
+          Copy-Item "$release\openlogi.exe" stage\bin\openlogi.exe
+          Copy-Item packaging\windows\openlogi-installation.json stage\openlogi-installation.json
+          Compress-Archive -Path stage\* -DestinationPath dist\OpenLogi-windows-x86_64.zip
+      # Uploaded before the MSI is built, so a WiX failure still leaves a build
+      # to test.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenLogi-windows-x86_64-portable
+          path: dist/*.zip
+          if-no-files-found: error
+      - name: Install the WiX toolset
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP wix
+          dotnet tool install wix --version 6.0.2 --tool-path $tools
+          Add-Content $env:GITHUB_PATH $tools
+          $env:PATH = "$tools;$env:PATH"
+          wix extension add --global WixToolset.UI.wixext/6.0.2
+          wix extension add --global WixToolset.Util.wixext/6.0.2
+      - name: Build the MSI
+        shell: pwsh
+        run: |
+          $stage = (Resolve-Path stage).Path
+          wix build packaging\windows\OpenLogi.wxs `
+            -ext WixToolset.UI.wixext `
+            -ext WixToolset.Util.wixext `
+            -arch x64 `
+            -d Version=0.0.0 `
+            -d ExeFile="$stage\OpenLogi.exe" `
+            -d AgentExeFile="$stage\openlogi-agent.exe" `
+            -d OverlayExeFile="$stage\openlogi-overlay.exe" `
+            -d CliExeFile="$stage\bin\openlogi.exe" `
+            -o dist\OpenLogi-windows-x86_64.msi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenLogi-windows-x86_64-msi
+          path: dist/*.msi
+          if-no-files-found: error
