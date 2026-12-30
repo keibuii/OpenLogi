@@ -168,13 +168,48 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: cargo run -q -p xtask -- release stamp-version --version "$VERSION"
+      # A fork has no Developer ID. Its own self-signed certificate keeps the
+      # Accessibility and Input Monitoring grants across updates, because macOS
+      # then recognizes every build as the same app. Without the secrets the
+      # bundle is signed ad-hoc (`-`): left unsigned, it keeps only the
+      # linker's signatures, which do not verify.
+      - name: Load the signing certificate
+        id: signing
+        env:
+          P12: ${{ secrets.FORK_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.FORK_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$P12" ]; then
+            echo "::notice::FORK_SIGNING_P12 is not set; signing ad-hoc"
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          p12="$RUNNER_TEMP/signing.p12"
+          keychain_password=$(openssl rand -hex 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          (umask 077 && printf '%s' "$P12" | base64 --decode > "$p12")
+          security import "$p12" -k "$keychain" -f pkcs12 -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          # By hash and without `-v`: a self-signed certificate is not trusted,
+          # so it is never listed as valid, but it signs.
+          identity=$(security find-identity -p codesigning "$keychain" |
+            awk '$1 == "1)" { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::FORK_SIGNING_P12 holds no code-signing identity" >&2
+            exit 1
+          fi
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
       - name: Build and package OpenLogi
         env:
           OPENLOGI_BUILD_VERSION: ${{ needs.version.outputs.build_version }}
-          # Ad-hoc: a fork has no Developer ID. Left unsigned, the bundle keeps
-          # only the linker's signatures, which do not verify and name the
-          # agent `openlogi_agent` instead of its bundle ID.
-          OPENLOGI_SIGN_IDENTITY: "-"
+          OPENLOGI_SIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
         run: cargo run -p xtask -- macos package --target ${{ matrix.target }}
       - name: Verify bundled architectures
         env:
@@ -192,7 +227,15 @@ jobs:
             test "$archs" = "$EXPECTED_ARCH"
           done
       - name: Verify the signature
-        run: codesign --verify --deep --strict target/release/bundle/osx/OpenLogi.app
+        run: |
+          set -euo pipefail
+          app="target/release/bundle/osx/OpenLogi.app"
+          codesign --verify --deep --strict "$app"
+          codesign --display --requirements - \
+            "$app/Contents/Library/LoginItems/OpenLogi Agent.app"
+      - name: Remove the signing keychain
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/signing.keychain-db"
       - name: Name the DMG
         env:
           LABEL: ${{ needs.version.outputs.label }}
