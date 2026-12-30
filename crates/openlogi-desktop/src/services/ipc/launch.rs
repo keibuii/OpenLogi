@@ -2,11 +2,12 @@
 //!
 //! On macOS production is supervised-only: `launchctl kickstart` the
 //! registered service, register it on demand when absent (registration *is*
-//! the supervised start), rebuild a registration launchd has no job for, and
-//! stop there — a login item the user switched off stays off, and a bundle
-//! whose registration fails needs its install fixed, not an unmanaged shadow
-//! agent. Only dev profiles (which never register) fall through to the direct
-//! launch (`open -g -n` / `disclaim`), which elsewhere is the only path.
+//! the supervised start), rebuild a registration launchd has no job for or
+//! holds to an earlier build's signature, and stop there — a login item the
+//! user switched off stays off, and a bundle whose registration fails needs
+//! its install fixed, not an unmanaged shadow agent. Only dev profiles (which
+//! never register) fall through to the direct launch (`open -g -n` /
+//! `disclaim`), which elsewhere is the only path.
 
 use std::path::PathBuf;
 
@@ -27,36 +28,38 @@ pub(super) fn spawn_agent() {
     // supervised rungs below; direct launch is reserved for dev profiles.
     #[cfg(target_os = "macos")]
     {
-        let kickstart = kickstart_registered_agent();
-        if kickstart == Kickstart::Started {
-            return;
-        }
-        // Second rung: on a fresh install this reflex outruns the
-        // backgrounded startup ensure — registering IS the supervised start,
-        // and the re-run kickstart doubles as the "did it take?" check. Dev
+        // Production converges the registration before asking for a start: on
+        // a fresh install registering IS the supervised start, and after an
+        // update the re-registration removes the job, which must not happen
+        // under the kickstarts below. The backgrounded startup ensure does the
+        // same work; whichever comes second finds nothing left to do. Dev
         // profiles never register implicitly (a login item into `target/`
         // goes stale).
-        if !openlogi_core::paths::is_dev_profile() {
-            // A record whose job launchd no longer has still reports
-            // `Enabled`, so plain convergence would leave it alone and every
-            // kickstart from here on answers "Could not find service" — the
-            // agent would stay down for the rest of the session. Say what
-            // launchctl saw so the registration can rebuild the job.
-            let registered = if kickstart == Kickstart::NoSuchJob {
-                crate::platform::registration::reregister_missing_job()
-            } else {
-                crate::platform::registration::ensure_registered()
-            };
-            match registered {
-                Ok(()) => {
-                    if kickstart_registered_agent() == Kickstart::Started {
-                        return;
-                    }
-                }
-                Err(error) => {
-                    warn!(error, "on-demand agent service registration failed");
-                }
+        let production = !openlogi_core::paths::is_dev_profile();
+        if production && let Err(error) = crate::platform::registration::ensure_registered() {
+            warn!(error, "on-demand agent service registration failed");
+        }
+        let mut kickstart = kickstart_registered_agent();
+        // A record whose job launchd no longer has still reports `Enabled`, so
+        // plain convergence left it alone and every kickstart from here on
+        // answers "Could not find service" — the agent would stay down for the
+        // rest of the session. Say what launchctl saw so the registration can
+        // rebuild the job.
+        if production && kickstart == Kickstart::NoSuchJob {
+            match crate::platform::registration::reregister_missing_job() {
+                Ok(()) => kickstart = kickstart_registered_agent(),
+                Err(error) => warn!(error, "could not rebuild the agent service registration"),
             }
+        }
+        if kickstart == Kickstart::Started {
+            // Accepted is not running: launchd says yes to a job whose every
+            // start macOS then kills.
+            if held_by_stale_constraint() {
+                replace_stale_constraint();
+            }
+            return;
+        }
+        if production {
             // Production stops here: the supervised rungs are the only
             // launchers, so a Login Items disable is a real off switch and a
             // failed registration is a broken install to fix, not something
@@ -142,10 +145,9 @@ fn kickstart_registered_agent() -> Kickstart {
     if registration::status() != registration::ServiceStatus::Enabled {
         return Kickstart::Unavailable;
     }
-    let Some(uid) = current_uid() else {
+    let Some(target) = service_target() else {
         return Kickstart::Unavailable;
     };
-    let target = format!("gui/{uid}/{}", registration::agent_service_label());
     match std::process::Command::new("/bin/launchctl")
         .arg("kickstart")
         .arg(&target)
@@ -181,6 +183,68 @@ fn failed_kickstart(code: Option<i32>) -> Kickstart {
     } else {
         Kickstart::Unavailable
     }
+}
+
+/// How long after `launchctl kickstart` returns a refused start has certainly
+/// been refused, and macOS has acted on it. `launchctl` does not wait for
+/// either; both took under 0.1 s on macOS 27.3.
+#[cfg(target_os = "macos")]
+const REFUSAL_SETTLES: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Replace a registration pinned to the previous build's signature.
+///
+/// macOS ties the background-item record to the code signature it was made
+/// from: the team for a Developer ID build, this exact build otherwise. After
+/// an update signed any other way, registering again finds the old record and
+/// launchd kills every start with a launch constraint violation. macOS drops
+/// the record only once a second start has been refused, and registering
+/// before that reuses it and starts the count over. So ask for that second
+/// start, which `launchctl` holds until launchd's respawn throttle (about ten
+/// seconds) lets it run, and only then register.
+#[cfg(target_os = "macos")]
+fn replace_stale_constraint() {
+    warn!("launchd holds the agent to an earlier build's signature — replacing its registration");
+    kickstart_registered_agent();
+    std::thread::sleep(REFUSAL_SETTLES);
+    if let Err(error) = crate::platform::registration::reregister_blocked_job() {
+        warn!(error, "could not replace the agent service registration");
+    }
+}
+
+/// Whether launchd refuses to start the agent because its registration was
+/// made for a differently signed build. Neither `SMAppService` (still
+/// `Enabled`) nor `launchctl kickstart` (exit status 0) reports it.
+#[cfg(target_os = "macos")]
+fn held_by_stale_constraint() -> bool {
+    std::thread::sleep(REFUSAL_SETTLES);
+    service_target()
+        .and_then(|target| {
+            std::process::Command::new("/bin/launchctl")
+                .arg("print")
+                .arg(target)
+                .output()
+                .ok()
+        })
+        .is_some_and(|out| reports_stale_constraint(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Read a `launchctl print` report for launchd's own mark on such a job. The
+/// format is not a stable interface: if the mark is ever renamed, the agent
+/// stays down as it would without this check.
+#[cfg(target_os = "macos")]
+fn reports_stale_constraint(report: &str) -> bool {
+    report
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("properties = "))
+        .flat_map(|properties| properties.split(" | "))
+        .any(|property| property == "needs LWCR update")
+}
+
+/// The agent service as `launchctl` addresses it: `gui/<uid>/<label>`.
+#[cfg(target_os = "macos")]
+fn service_target() -> Option<String> {
+    let label = crate::platform::registration::agent_service_label();
+    current_uid().map(|uid| format!("gui/{uid}/{label}"))
 }
 
 /// The current user's uid, read from the home directory's owner: `launchctl`
@@ -245,5 +309,19 @@ mod tests {
         assert_eq!(failed_kickstart(Some(1)), Kickstart::Unavailable);
         // Killed by a signal: no exit code at all.
         assert_eq!(failed_kickstart(None), Kickstart::Unavailable);
+    }
+
+    #[test]
+    fn only_a_job_held_to_another_signature_reads_as_stale() {
+        // Both reports are excerpts of `launchctl print` on macOS 27.3.
+        let blocked = "gui/501/org.openlogi.agent.service = {\n\tstate = spawn scheduled\n\
+                       \tjob state = spawn failed\n\n\tproperties = partial import | resolve \
+                       program | needs LWCR update | has LWCR\n}\n";
+        let running = "gui/501/org.openlogi.agent.service = {\n\tstate = running\n\
+                       \tjob state = running\n\n\tproperties = partial import | resolve \
+                       program | has LWCR\n}\n";
+        assert!(reports_stale_constraint(blocked));
+        assert!(!reports_stale_constraint(running));
+        assert!(!reports_stale_constraint(""));
     }
 }
