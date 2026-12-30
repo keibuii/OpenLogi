@@ -160,8 +160,8 @@ pub(super) async fn rollback_host_switch_start(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        HostSwitchStop, HostSwitchStopReason, HostTrigger, KeyboardHosts, KeyboardPosition,
-        monitor_host_switch, run_host_switch_session,
+        HostSwitchMemory, HostSwitchStop, HostSwitchStopReason, HostTrigger, KeyboardHosts,
+        KeyboardPosition, monitor_host_switch, run_host_switch_session,
     };
     use super::*;
     use crate::backend::NodeId;
@@ -248,6 +248,7 @@ mod tests {
                 run_host_switch_session(
                     route.clone(),
                     &[],
+                    &HostSwitchMemory::default(),
                     stopped,
                     &registry,
                     &empty_pool(),
@@ -353,8 +354,17 @@ mod tests {
                 registry.replace_node(node.clone(), [], channel.clone());
             };
             let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let memory = HostSwitchMemory::default();
                 tokio::join!(
-                    run_host_switch_session(route.clone(), &[], stopped, &registry, &pool, gate),
+                    run_host_switch_session(
+                        route.clone(),
+                        &[],
+                        &memory,
+                        stopped,
+                        &registry,
+                        &pool,
+                        gate
+                    ),
                     withdraw,
                 )
             })
@@ -395,7 +405,16 @@ mod tests {
             stop.send(HostSwitchStopReason::Graceful).unwrap();
             let (_signal, gate) = crate::device_io_channel();
             assert!(matches!(
-                run_host_switch_session(route, &[], stopped, &registry, &empty_pool(), gate).await,
+                run_host_switch_session(
+                    route,
+                    &[],
+                    &HostSwitchMemory::default(),
+                    stopped,
+                    &registry,
+                    &empty_pool(),
+                    gate
+                )
+                .await,
                 Ok(HostSwitchSessionOutcome::Restored {
                     requested_host: None
                 })
@@ -417,13 +436,13 @@ mod tests {
         let registry = ChannelRegistry::default();
         let (raw, _) = ScriptedRawHidChannel::with_responder(|_| None);
         let retired = SharedChannel::new(scripted_channel(raw).await, route);
-        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let (_stop, mut stopped) = tokio::sync::oneshot::channel();
         let (_presses, mut presses) = tokio::sync::mpsc::unbounded_channel();
         let (_signal, gate) = crate::device_io_channel();
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(100),
             monitor_host_switch(
-                stopped,
+                &mut stopped,
                 &mut presses,
                 POSITION,
                 &registry,
@@ -453,14 +472,14 @@ mod tests {
         let current = registry
             .lookup(&route)
             .expect("the keyboard channel should be published");
-        let monitored = |stopped, mut presses| {
+        let monitored = |mut stopped, mut presses| {
             let (registry, current) = (registry.clone(), current.clone());
             async move {
                 let (_signal, gate) = crate::device_io_channel();
                 tokio::time::timeout(
                     std::time::Duration::from_millis(100),
                     monitor_host_switch(
-                        stopped,
+                        &mut stopped,
                         &mut presses,
                         POSITION,
                         &registry,
@@ -519,7 +538,7 @@ mod tests {
             cid: 0x00d3,
             host: 0,
             mode: ReportingMode::Diverted,
-            original: CidReporting {
+            original: Some(CidReporting {
                 cid: ControlId(0x00d3),
                 diverted: false,
                 persistently_diverted: true,
@@ -528,7 +547,7 @@ mod tests {
                 remap: Some(ControlId(0x1234)),
                 analytics_key_events: false,
                 raw_wheel: true,
-            },
+            }),
         };
         let pending = PendingHostSwitchRestore::new(&retired, 0x22, vec![control])
             .expect("one armed control must require restoration");

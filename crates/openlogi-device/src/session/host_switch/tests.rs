@@ -17,7 +17,8 @@ use super::{
 use crate::ChannelPool;
 use crate::backend::NodeId;
 use crate::channel::scripted::{
-    ScriptedBackend, ScriptedRawHidChannel, feature_error, scripted_channel as raw_scripted_channel,
+    ScriptedBackend, ScriptedRawHidChannel, feature_error, register_error,
+    scripted_channel as raw_scripted_channel,
 };
 use crate::replay::ReplayChannelHandle;
 use crate::reprog_controls::{
@@ -547,7 +548,7 @@ fn armed_control() -> ArmedControl {
         cid: 0x00d3,
         host: 0,
         mode: ReportingMode::Diverted,
-        original: noisy_reporting(),
+        original: Some(noisy_reporting()),
     }
 }
 
@@ -664,7 +665,7 @@ fn analytics_event_selects_the_matching_host() {
         cid: 0x00d3,
         host: 2,
         mode: ReportingMode::Analytics,
-        original: noisy_reporting(),
+        original: Some(noisy_reporting()),
     }];
     let mut events = [AnalyticsKeyEvent::default(); 5];
     events[0] = AnalyticsKeyEvent {
@@ -683,7 +684,7 @@ fn a_key_event_counts_only_for_the_mode_its_control_was_armed_in() {
         cid: 0x00d3,
         host: 2,
         mode,
-        original: noisy_reporting(),
+        original: Some(noisy_reporting()),
     };
     let mut analytics = [AnalyticsKeyEvent::default(); 5];
     analytics[0] = AnalyticsKeyEvent {
@@ -721,7 +722,7 @@ fn a_diverted_report_without_a_host_key_releases_it() {
         cid: 0x00d3,
         host: 2,
         mode,
-        original: noisy_reporting(),
+        original: Some(noisy_reporting()),
     };
     let another_key_held = ReprogControlsEvent::DivertedButtons([
         ControlId(0x00c3),
@@ -856,11 +857,11 @@ fn diverted_cleanup_lands_on_native_even_when_found_diverted() {
         cid: 0x00d3,
         host: 2,
         mode: ReportingMode::Diverted,
-        original: CidReporting {
+        original: Some(CidReporting {
             diverted: true,
             raw_xy: true,
             ..noisy_reporting()
-        },
+        }),
     });
 
     assert_eq!(change.diverted, Some(false));
@@ -876,10 +877,10 @@ fn analytics_cleanup_restores_the_original_analytics_bit() {
         cid: 0x00d3,
         host: 2,
         mode: ReportingMode::Analytics,
-        original: CidReporting {
+        original: Some(CidReporting {
             analytics_key_events: true,
             ..noisy_reporting()
-        },
+        }),
     });
 
     assert_eq!(change.analytics_key_events, Some(true));
@@ -980,6 +981,23 @@ fn bolt_pair(request: &[u8], keyboard: PairedKeyboard) -> Option<Vec<u8>> {
     Some(response)
 }
 
+/// [`bolt_pair`] with a mouse that leaves this host on its first switch.
+fn leaving_mouse(keyboard: PairedKeyboard) -> impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let gone = AtomicBool::new(false);
+    move |request| {
+        if is_request(request, MOUSE_SLOT, MOUSE_CHANGE_HOST_INDEX, 1) {
+            gone.store(true, Ordering::SeqCst);
+            return None;
+        }
+        if request[1] == MOUSE_SLOT && gone.load(Ordering::SeqCst) {
+            return Some(register_error(request, 0x04));
+        }
+        bolt_pair(request, keyboard)
+    }
+}
+
 /// The control ID (low byte) of the keyboard's key for host 1 in
 /// [`bolt_pair`].
 const HOST_1_CID: u8 = 0xd2;
@@ -1049,7 +1067,7 @@ async fn trigger_session(
     ready: (u8, u8),
     report: Vec<u8>,
 ) -> (SessionResult, Vec<Vec<u8>>) {
-    let session = RunningSession::start(move |request| bolt_pair(request, keyboard)).await;
+    let session = RunningSession::start(leaving_mouse(keyboard)).await;
     let (ready_index, ready_function) = ready;
     session.written(ready_index, ready_function, 1).await;
     session.send(report);
@@ -1065,11 +1083,20 @@ struct RunningSession {
     stop: Option<oneshot::Sender<super::HostSwitchStopReason>>,
     incoming: mpsc::UnboundedSender<Vec<u8>>,
     handle: crate::replay::ReplayChannelHandle,
+    registry: ChannelRegistry,
 }
 
 impl RunningSession {
     /// Spawn the session. It runs once the test yields.
     async fn start(responder: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static) -> Self {
+        Self::start_knowing(super::HostSwitchMemory::default(), responder).await
+    }
+
+    /// [`Self::start`] with what earlier sessions learned.
+    async fn start_knowing(
+        session_memory: super::HostSwitchMemory,
+        responder: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
         let (raw, handle) = ScriptedRawHidChannel::with_dynamic_responder(responder);
         let incoming = raw.incoming_sender();
         let registry = ChannelRegistry::default();
@@ -1079,14 +1106,16 @@ impl RunningSession {
             raw_scripted_channel(raw).await,
         );
         let (stop, stopped) = oneshot::channel();
+        let session_registry = registry.clone();
         let task = tokio::spawn(async move {
             let (_signal, gate) = device_io_channel();
             let pool = ChannelPool::with_backend(ScriptedBackend::new(Vec::new()));
             run_host_switch_session(
                 bolt_route(KEYBOARD_SLOT),
                 &[bolt_route(MOUSE_SLOT)],
+                &session_memory,
                 stopped,
-                &registry,
+                &session_registry,
                 &pool,
                 gate,
             )
@@ -1097,7 +1126,22 @@ impl RunningSession {
             stop: Some(stop),
             incoming,
             handle,
+            registry,
         }
+    }
+
+    /// Publish the receiver without the keyboard, as inventory does once it
+    /// notices that the keyboard left.
+    fn withdraw_keyboard(&self) {
+        let shared = self
+            .registry
+            .lookup(&bolt_route(MOUSE_SLOT))
+            .expect("the mouse is published");
+        self.registry.replace_node(
+            NodeId::from("bolt-receiver".to_owned()),
+            [bolt_route(MOUSE_SLOT)],
+            Arc::clone(shared.channel()),
+        );
     }
 
     /// Ask the session to stop, as the host-switch manager does.
@@ -1235,6 +1279,69 @@ fn moves_mouse_to_host_1(writes: &[Vec<u8>]) -> bool {
     writes
         .iter()
         .any(|report| is_request(report, MOUSE_SLOT, MOUSE_CHANGE_HOST_INDEX, 1) && report[4] == 1)
+}
+
+/// Move the mouse of [`bolt_pair`] to host 1 ahead of its keyboard. The mouse
+/// leaves on write number `leaves_on`, or never. Returns what became of it and
+/// how many switches were written.
+async fn move_mouse_ahead(leaves_on: Option<usize>) -> (super::LinkedMove, usize) {
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: false,
+        host_key: None,
+    };
+    let is_switch = |report: &[u8]| is_request(report, MOUSE_SLOT, MOUSE_CHANGE_HOST_INDEX, 1);
+    let switches = std::sync::atomic::AtomicUsize::new(0);
+    let (raw, handle) = ScriptedRawHidChannel::with_dynamic_responder(move |request| {
+        if is_switch(request) {
+            switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return None;
+        }
+        if request[1] == MOUSE_SLOT
+            && leaves_on
+                .is_some_and(|write| switches.load(std::sync::atomic::Ordering::SeqCst) >= write)
+        {
+            // The receiver answers `ConnectFail` for a mouse that is away.
+            return Some(register_error(request, 0x04));
+        }
+        bolt_pair(request, keyboard)
+    });
+    let channel = raw_scripted_channel(raw).await;
+    let change = super::prepare_host_change_on(&channel, MOUSE_SLOT, 1)
+        .await
+        .expect("the mouse is here and has host 1");
+    let moved = super::move_and_confirm(change)
+        .await
+        .expect("the scripted writes succeed");
+    let written = handle
+        .written_reports()
+        .iter()
+        .filter(|report| is_switch(report))
+        .count();
+    (moved, written)
+}
+
+#[tokio::test]
+async fn a_linked_device_that_leaves_is_told_once() {
+    let (moved, written) = move_mouse_ahead(Some(1)).await;
+    assert_eq!(moved, super::LinkedMove::Left { writes: 1 });
+    assert_eq!(written, 1);
+}
+
+/// Counter-proof: with one write and no check, as before, the mouse stays.
+#[tokio::test]
+async fn a_linked_device_that_ignores_the_first_switch_is_told_again() {
+    let (moved, written) = move_mouse_ahead(Some(2)).await;
+    assert_eq!(moved, super::LinkedMove::Left { writes: 2 });
+    assert_eq!(written, 2);
+}
+
+#[tokio::test]
+async fn a_linked_device_that_never_leaves_does_not_hold_the_keyboard_forever() {
+    let (moved, written) = move_mouse_ahead(None).await;
+    assert_eq!(moved, super::LinkedMove::StillHere);
+    assert_eq!(written, 3);
 }
 
 #[tokio::test]
@@ -1589,6 +1696,385 @@ async fn a_held_host_key_stays_diverted_until_its_release() {
     );
 }
 
+/// What [`bolt_pair`]'s keyboard does once its host key is being armed.
+#[derive(Clone, Copy)]
+enum WhileArming {
+    /// It left for another host: the receiver answers `ConnectFail` for it.
+    Leaves,
+    /// It fails the write, and still answers everything else.
+    FailsAndStays,
+    /// It stops answering, and the receiver does not report it gone.
+    FallsSilent,
+}
+
+/// Run a session whose keyboard does `event` while its host key is armed,
+/// with the paired slots known from an earlier session. Returns whether the
+/// mouse was moved to host 1.
+async fn mouse_follows_while_arming(
+    event: WhileArming,
+    paired: [bool; 3],
+    last_destination: Option<u8>,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let memory = super::HostSwitchMemory::default();
+    let slots = paired.map(|paired| super::hosts::HostSlot {
+        empty: !paired,
+        name: None,
+    });
+    memory.remember(&bolt_route(KEYBOARD_SLOT), HostTable(slots.to_vec()));
+    if let Some(host) = last_destination {
+        memory.remember_destination(&bolt_route(KEYBOARD_SLOT), host);
+    }
+    let gone = AtomicBool::new(false);
+    let session = RunningSession::start_knowing(memory, move |request| {
+        if is_request(request, KEYBOARD_SLOT, REPROG_INDEX, 3) {
+            match event {
+                WhileArming::Leaves | WhileArming::FallsSilent => {
+                    gone.store(true, Ordering::SeqCst);
+                }
+                WhileArming::FailsAndStays => return Some(feature_error(request, HW_ERROR)),
+            }
+        }
+        if request[1] == KEYBOARD_SLOT && gone.load(Ordering::SeqCst) {
+            return matches!(event, WhileArming::Leaves).then(|| register_error(request, 0x04));
+        }
+        bolt_pair(request, keyboard)
+    })
+    .await;
+    // The stalled arm waits longer than this for the keyboard that left, but
+    // the mouse must not wait for it.
+    session.written(REPROG_INDEX, 3, 1).await;
+    let wait = match event {
+        WhileArming::Leaves | WhileArming::FailsAndStays => 1500,
+        WhileArming::FallsSilent => 3000,
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+    session.task.abort();
+    moves_mouse_to_host_1(&session.handle.written_reports())
+}
+
+/// Counter-proof: without the inference the session only fails to arm, and
+/// the mouse stays.
+#[tokio::test]
+async fn a_keyboard_that_leaves_while_it_is_armed_takes_the_mouse_along() {
+    assert!(mouse_follows_while_arming(WhileArming::Leaves, [true, true, false], None).await);
+}
+
+#[tokio::test]
+async fn an_unheard_departure_with_two_possible_hosts_leaves_the_mouse() {
+    assert!(!mouse_follows_while_arming(WhileArming::Leaves, [true, true, true], None).await);
+}
+
+/// Counter-proof: with only the count of paired slots, a slot that keeps an
+/// old pairing leaves the mouse behind.
+#[tokio::test]
+async fn an_unheard_departure_goes_where_the_keyboard_last_went() {
+    assert!(mouse_follows_while_arming(WhileArming::Leaves, [true, true, true], Some(1)).await);
+}
+
+/// Counter-proof: counting an unanswered ping as a departure moves the mouse
+/// away from a keyboard that is still here.
+#[tokio::test]
+async fn a_keyboard_that_falls_silent_while_it_is_armed_leaves_the_mouse() {
+    assert!(!mouse_follows_while_arming(WhileArming::FallsSilent, [true, true, false], None).await);
+}
+
+/// Every answer is slow, so the start takes long without ever stalling.
+/// Counter-proof: timing the whole start sends a ping between its requests.
+#[tokio::test]
+async fn a_slow_start_is_not_interrupted_by_pings() {
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let memory = super::HostSwitchMemory::default();
+    let slots = [false, false, true].map(|empty| super::hosts::HostSlot { empty, name: None });
+    memory.remember(&bolt_route(KEYBOARD_SLOT), HostTable(slots.to_vec()));
+    memory.remember_current_host(&bolt_route(KEYBOARD_SLOT), 0);
+    let session = RunningSession::start_knowing(memory, move |request| {
+        if request[1] == KEYBOARD_SLOT {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        bolt_pair(request, keyboard)
+    })
+    .await;
+    session.written(REPROG_INDEX, 3, 1).await;
+    session.task.abort();
+    let pings = session
+        .handle
+        .written_reports()
+        .iter()
+        .filter(|report| is_request(report, KEYBOARD_SLOT, 0x00, 1))
+        .count();
+    assert_eq!(pings, 1, "only the ping that opens the keyboard");
+}
+
+/// The keyboard answers the opening ping and then leaves, so the first read
+/// stalls. Counter-proof: waiting for that read moves the mouse only after 5 s.
+#[tokio::test]
+async fn a_keyboard_that_leaves_while_the_session_starts_takes_the_mouse_along() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let memory = super::HostSwitchMemory::default();
+    let slots = [false, false, true].map(|empty| super::hosts::HostSlot { empty, name: None });
+    memory.remember(&bolt_route(KEYBOARD_SLOT), HostTable(slots.to_vec()));
+    memory.remember_current_host(&bolt_route(KEYBOARD_SLOT), 0);
+    let gone = AtomicBool::new(false);
+    let session = RunningSession::start_knowing(memory, move |request| {
+        if is_request(request, KEYBOARD_SLOT, CHANGE_HOST_INDEX, 0) {
+            gone.store(true, Ordering::SeqCst);
+        }
+        if request[1] == KEYBOARD_SLOT && gone.load(Ordering::SeqCst) {
+            // Only a ping is answered with an error; another request stalls.
+            return (request[2] == 0x00).then(|| register_error(request, 0x04));
+        }
+        bolt_pair(request, keyboard)
+    })
+    .await;
+    session.written(CHANGE_HOST_INDEX, 0, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    session.task.abort();
+    assert!(moves_mouse_to_host_1(&session.handle.written_reports()));
+}
+
+#[test]
+fn the_last_destination_counts_only_as_another_paired_slot() {
+    let keyboard = bolt_route(KEYBOARD_SLOT);
+    let destination = |paired: [bool; 4], last, current| {
+        let memory = super::HostSwitchMemory::default();
+        let slots = paired.map(|paired| super::hosts::HostSlot {
+            empty: !paired,
+            name: None,
+        });
+        memory.remember(&keyboard, HostTable(slots.to_vec()));
+        memory.remember_destination(&keyboard, last);
+        memory.likely_destination(&keyboard, current)
+    };
+    assert_eq!(destination([true, true, true, false], 2, 0), Some(2));
+    assert_eq!(destination([true, true, true, false], 0, 0), None);
+    assert_eq!(destination([true, true, true, false], 3, 0), None);
+    assert_eq!(destination([true, true, true, false], 9, 0), None);
+    assert_eq!(
+        destination([true, false, true, false], 1, 0),
+        Some(2),
+        "the only other paired slot needs no history"
+    );
+}
+
+#[tokio::test]
+async fn a_keyboard_that_fails_to_arm_but_stays_leaves_the_mouse() {
+    assert!(
+        !mouse_follows_while_arming(WhileArming::FailsAndStays, [true, true, false], None).await
+    );
+}
+
+/// Counter-proof: without the listener the one arming write stays the only one.
+#[tokio::test]
+async fn a_reconnected_keyboard_has_its_host_keys_armed_again() {
+    const WIRELESS_INDEX: u8 = 0x09;
+    let memory = super::HostSwitchMemory::default();
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: false,
+        host_key: Some(HostKey::Divertable),
+    };
+    let session = RunningSession::start_knowing(memory.clone(), move |request| {
+        let mut reply = bolt_pair(request, keyboard)?;
+        if is_request(request, KEYBOARD_SLOT, 0x00, 0) && request[4..6] == [0x1d, 0x4b] {
+            reply[4] = WIRELESS_INDEX;
+        }
+        Some(reply)
+    })
+    .await;
+    // The last read before the session watches: the lookup of `0x1d4b`.
+    session.written(REPROG_INDEX, 3, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let mut broadcast = vec![0; 20];
+    broadcast[..7].copy_from_slice(&[0x11, KEYBOARD_SLOT, WIRELESS_INDEX, 0, 1, 1, 1]);
+    session.send(broadcast);
+    session.written(REPROG_INDEX, 3, 3).await;
+    session.send(diverted_report(&[HOST_1_CID]));
+    session.send(diverted_report(&[]));
+    let (outcome, writes) = session.outcome().await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(HostSwitchSessionOutcome::Restored {
+                requested_host: Some(1)
+            })
+        ),
+        "the armed key still switches"
+    );
+    assert!(
+        !moves_mouse_to_host_1(&writes),
+        "the caller moves the mouse"
+    );
+    let slots = [false; 3].map(|empty| super::hosts::HostSlot { empty, name: None });
+    memory.remember(&bolt_route(KEYBOARD_SLOT), HostTable(slots.to_vec()));
+    assert_eq!(
+        memory.likely_destination(&bolt_route(KEYBOARD_SLOT), 0),
+        Some(1),
+        "the heard switch is remembered"
+    );
+}
+
+/// The mouse ignores the first write. Counter-proof: a single unconfirmed
+/// write leaves it here after the keyboard left.
+#[tokio::test]
+async fn a_mouse_that_ignores_the_first_switch_is_told_again_after_a_departure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 2,
+        announces: true,
+        hosts_info: false,
+        host_key: None,
+    };
+    let switches = Arc::new(AtomicUsize::new(0));
+    let session = RunningSession::start({
+        let switches = Arc::clone(&switches);
+        move |request| {
+            if is_request(request, MOUSE_SLOT, MOUSE_CHANGE_HOST_INDEX, 1) {
+                switches.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            if request[1] == MOUSE_SLOT && switches.load(Ordering::SeqCst) > 1 {
+                return Some(register_error(request, 0x04));
+            }
+            bolt_pair(request, keyboard)
+        }
+    })
+    .await;
+    session.written(CHANGE_HOST_INDEX, 4, 1).await;
+    session.send(announcement(0, 1));
+    let (outcome, _) = session.outcome().await;
+    assert!(matches!(
+        outcome,
+        Ok(HostSwitchSessionOutcome::Departed { .. })
+    ));
+    assert_eq!(switches.load(Ordering::SeqCst), 2);
+}
+
+/// The firmware drops the diversion without a reconnect report. Counter-proof:
+/// arming only once leaves the key unarmed for the rest of the session.
+#[tokio::test]
+async fn a_diversion_that_the_keyboard_drops_is_written_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: false,
+        host_key: Some(HostKey::Divertable),
+    };
+    let diverts = AtomicUsize::new(0);
+    let session = RunningSession::start(move |request| {
+        let mut reply = bolt_pair(request, keyboard)?;
+        if is_request(request, KEYBOARD_SLOT, REPROG_INDEX, 3) {
+            diverts.fetch_add(1, Ordering::SeqCst);
+        }
+        // Only the first diversion is dropped.
+        if is_request(request, KEYBOARD_SLOT, REPROG_INDEX, 2) {
+            reply[6] = u8::from(diverts.load(Ordering::SeqCst) > 1);
+        }
+        Some(reply)
+    })
+    .await;
+    session.written(REPROG_INDEX, 3, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    session.written(REPROG_INDEX, 3, 2).await;
+    session.written(REPROG_INDEX, 2, 1).await;
+    session.task.abort();
+}
+
+/// The keyboard leaves 4 s after its keys were armed, and no key was heard.
+/// Counter-proof: a window of 3 s leaves the mouse behind.
+#[tokio::test]
+async fn a_keyboard_lost_seconds_after_arming_takes_the_mouse_along() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let keyboard = PairedKeyboard {
+        change_host_version: 1,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let gone = Arc::new(AtomicBool::new(false));
+    let session = RunningSession::start({
+        let gone = Arc::clone(&gone);
+        move |request| {
+            if request[1] == KEYBOARD_SLOT && gone.load(Ordering::SeqCst) {
+                return Some(register_error(request, 0x04));
+            }
+            bolt_pair(request, keyboard)
+        }
+    })
+    .await;
+    session.written(REPROG_INDEX, 3, 1).await;
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    gone.store(true, Ordering::SeqCst);
+    session.withdraw_keyboard();
+    let (outcome, writes) = session.outcome().await;
+    assert!(matches!(
+        outcome,
+        Ok(HostSwitchSessionOutcome::Departed { restore: Some(_) })
+    ));
+    assert!(moves_mouse_to_host_1(&writes));
+}
+
+/// Counter-proof: ending the session on the key for the current host stops it
+/// here, and the keys stay unarmed until a successor scans the keyboard again.
+#[tokio::test]
+async fn the_key_for_the_current_host_keeps_the_session_armed() {
+    // The scripted keyboard is on host 1, the host of its only host key.
+    let keyboard = PairedKeyboard {
+        change_host_version: 2,
+        announces: false,
+        hosts_info: true,
+        host_key: Some(HostKey::Divertable),
+    };
+    let mut session = RunningSession::start(move |request| {
+        let mut reply = bolt_pair(request, keyboard)?;
+        if is_request(request, KEYBOARD_SLOT, CHANGE_HOST_INDEX, 0) {
+            reply[5] = 1;
+        }
+        Some(reply)
+    })
+    .await;
+    session.written(REPROG_INDEX, 3, 1).await;
+    session.send(diverted_report(&[HOST_1_CID]));
+    session.send(diverted_report(&[]));
+    // The rename is heard after the release, and its read shows the release was.
+    session.send(rename_reply());
+    session.written(HOSTS_INFO_INDEX, 1, 6).await;
+    assert!(!session.task.is_finished(), "the keys stay armed");
+
+    session.stop_for(super::HostSwitchStopReason::Graceful);
+    let (outcome, _) = session.outcome().await;
+    assert!(matches!(
+        outcome,
+        Ok(HostSwitchSessionOutcome::Restored {
+            requested_host: None
+        })
+    ));
+}
+
 #[tokio::test]
 async fn a_stop_waits_for_a_held_host_key_before_handing_it_back() {
     // A software request stops the session while a K580's host key is held.
@@ -1753,12 +2239,12 @@ async fn an_offline_receiver_slot_keeps_a_queued_departure_but_drops_a_press() {
         (HostTrigger::Reported(1), HostSwitchStop::Departed(1)),
         (HostTrigger::Pressed(1), HostSwitchStop::ReceiverSlotGone),
     ] {
-        let (_shutdown_tx, shutdown) = oneshot::channel();
+        let (_shutdown_tx, mut shutdown) = oneshot::channel();
         let (triggers_tx, mut triggers) = mpsc::unbounded_channel();
         triggers_tx.send(trigger).unwrap();
         let (_signal, gate) = device_io_channel();
         let stop = monitor_host_switch(
-            shutdown,
+            &mut shutdown,
             &mut triggers,
             position,
             &registry,
