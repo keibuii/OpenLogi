@@ -40,7 +40,7 @@ const TITLE: &str = "OpenLogi Component Gallery";
 
 /// Run the isolated development gallery application.
 pub(crate) fn run() {
-    let app = gpui_kit::application().with_assets(crate::app_assets::AppAssets);
+    let app = crate::platform::application::new_application(crate::app_assets::AppAssets);
     app.run(|cx| {
         gpui_kit::init(cx);
         theme::register_builtin_themes(cx);
