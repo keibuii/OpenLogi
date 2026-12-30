@@ -1,7 +1,8 @@
 name: Fork CI
 
-# Checks and unsigned installers for macOS and Windows on GitHub-hosted
-# runners. `ci.yml` and `build.yml` run on Namespace runners that only the
+# Checks for macOS and Windows on GitHub-hosted runners, plus unsigned
+# installers when a release is published or the workflow is started by hand.
+# `ci.yml` and `build.yml` run on Namespace runners that only the
 # upstream repository has, so on a fork their jobs wait in the queue and never
 # start. The commands match those two files; signing, betas and Linux are left
 # out.
@@ -9,10 +10,12 @@ on:
   push:
     branches: [master]
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
 
 concurrency:
-  group: fork-ci-${{ github.event.pull_request.number || github.ref }}
+  group: fork-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -76,7 +79,7 @@ jobs:
 
   build-macos:
     name: macOS DMG (${{ matrix.arch }})
-    if: ${{ github.repository != 'AprilNEA/OpenLogi' }}
+    if: ${{ github.repository != 'AprilNEA/OpenLogi' && contains(fromJSON('["release", "workflow_dispatch"]'), github.event_name) }}
     # Apple Silicon compiles both slices, and this image carries the Xcode 26
     # that the app icon needs.
     runs-on: macos-26
@@ -136,7 +139,7 @@ jobs:
 
   build-windows:
     name: Windows ZIP and MSI (x86_64)
-    if: ${{ github.repository != 'AprilNEA/OpenLogi' }}
+    if: ${{ github.repository != 'AprilNEA/OpenLogi' && contains(fromJSON('["release", "workflow_dispatch"]'), github.event_name) }}
     runs-on: windows-2022
     timeout-minutes: 120
     env:
