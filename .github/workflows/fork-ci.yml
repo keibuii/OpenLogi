@@ -1,6 +1,6 @@
 name: Fork CI
 
-# Checks for macOS and Windows on GitHub-hosted runners, plus unsigned
+# Checks for macOS and Windows on GitHub-hosted runners, plus self-built
 # installers when a release is published or the workflow is started by hand.
 # `ci.yml` and `build.yml` run on Namespace runners that only the
 # upstream repository has, so on a fork their jobs wait in the queue and never
@@ -171,6 +171,10 @@ jobs:
       - name: Build and package OpenLogi
         env:
           OPENLOGI_BUILD_VERSION: ${{ needs.version.outputs.build_version }}
+          # Ad-hoc: a fork has no Developer ID. Left unsigned, the bundle keeps
+          # only the linker's signatures, which do not verify and name the
+          # agent `openlogi_agent` instead of its bundle ID.
+          OPENLOGI_SIGN_IDENTITY: "-"
         run: cargo run -p xtask -- macos package --target ${{ matrix.target }}
       - name: Verify bundled architectures
         env:
@@ -187,6 +191,8 @@ jobs:
             echo "$binary: $archs"
             test "$archs" = "$EXPECTED_ARCH"
           done
+      - name: Verify the signature
+        run: codesign --verify --deep --strict target/release/bundle/osx/OpenLogi.app
       - name: Name the DMG
         env:
           LABEL: ${{ needs.version.outputs.label }}
