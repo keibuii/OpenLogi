@@ -1,6 +1,8 @@
 //! The macOS implementation: `SMAppService` over `objc2-service-management`,
 //! plus the version marker that drives re-registration after an app update.
 
+use std::sync::{Mutex, PoisonError};
+
 use super::ServiceStatus;
 
 /// The launchd service label this process manages: its own profile's.
@@ -34,10 +36,14 @@ enum LaunchdJob {
     /// Something removed the job (a `launchctl bootout` / `unload`, from a
     /// cleanup tool or by hand) while the record survived it.
     Missing,
+    /// The job exists, but the record holds it to a differently signed build,
+    /// so macOS kills every start.
+    Blocked,
 }
 
 /// The pure convergence rule behind [`ensure_registered`] and
-/// [`reregister_missing_job`] (which is what the tests below pin down).
+/// [`reregister_missing_job`] and [`reregister_blocked_job`] (which is what the
+/// tests below pin down).
 ///
 /// - Absent (`NotRegistered`) → register. `NotFound` also attempts it, so a
 ///   broken bundle surfaces an informative framework error instead of
@@ -46,12 +52,14 @@ enum LaunchdJob {
 /// - `Enabled` with no job left in launchd → re-register: registering again
 ///   returns `kSMErrorAlreadyRegistered` against the surviving record and
 ///   submits nothing, so the dance is what puts a startable job back.
+/// - `Enabled` with a job macOS refuses to start → re-register, for a record
+///   made from this build.
 /// - `RequiresApproval` → nothing, ever: the user's System Settings choice
 ///   outranks the update and repair paths too.
 fn ensure_action(status: ServiceStatus, stale: bool, job: LaunchdJob) -> Option<EnsureAction> {
     match status {
         ServiceStatus::NotRegistered | ServiceStatus::NotFound => Some(EnsureAction::Register),
-        ServiceStatus::Enabled if stale || job == LaunchdJob::Missing => {
+        ServiceStatus::Enabled if stale || job != LaunchdJob::Unobserved => {
             Some(EnsureAction::Reregister)
         }
         ServiceStatus::Enabled | ServiceStatus::RequiresApproval => None,
@@ -74,9 +82,27 @@ pub fn reregister_missing_job() -> Result<(), String> {
     converge(LaunchdJob::Missing)
 }
 
+/// Replace a registration made from a differently signed build, whose job
+/// launchd accepts and macOS then kills. The version marker cannot tell: the
+/// update's own re-registration already moved it. Only works once macOS has
+/// dropped the old record, which the caller waits for.
+///
+/// # Errors
+///
+/// The framework's error description, as for [`ensure_registered`].
+pub fn reregister_blocked_job() -> Result<(), String> {
+    converge(LaunchdJob::Blocked)
+}
+
 /// Apply [`ensure_action`] and record the version that registered, so the next
 /// update is recognised as stale.
+///
+/// One caller at a time: the startup ensure and the spawn reflex both run at
+/// launch, and after an update each would otherwise see the stale marker and
+/// remove the job the other had just submitted.
 fn converge(job: LaunchdJob) -> Result<(), String> {
+    static CONVERGING: Mutex<()> = Mutex::new(());
+    let _converging = CONVERGING.lock().unwrap_or_else(PoisonError::into_inner);
     match ensure_action(backend::status(), registration_is_stale(), job) {
         Some(EnsureAction::Register) => {
             backend::register()?;
@@ -88,6 +114,9 @@ fn converge(job: LaunchdJob) -> Result<(), String> {
             match job {
                 LaunchdJob::Missing => {
                     tracing::info!("re-registered the agent service (launchd had no job for it)");
+                }
+                LaunchdJob::Blocked => {
+                    tracing::info!("re-registered the agent service (signature changed)");
                 }
                 LaunchdJob::Unobserved => {
                     tracing::info!("re-registered the agent service (executable changed)");
@@ -301,6 +330,16 @@ mod tests {
     }
 
     #[test]
+    fn a_job_held_to_another_signature_is_reregistered() {
+        // The update already re-registered once and moved the version marker,
+        // so only what launchd said can ask for the second round.
+        assert_eq!(
+            ensure_action(ServiceStatus::Enabled, false, LaunchdJob::Blocked),
+            Some(EnsureAction::Reregister)
+        );
+    }
+
+    #[test]
     fn a_system_settings_disable_is_never_overridden() {
         // Not on a normal launch, not by the update path, and not by the
         // repair either: the user's Login Items choice outranks all three.
@@ -322,6 +361,10 @@ mod tests {
         );
         assert_eq!(
             ensure_action(ServiceStatus::RequiresApproval, false, LaunchdJob::Missing),
+            None
+        );
+        assert_eq!(
+            ensure_action(ServiceStatus::RequiresApproval, false, LaunchdJob::Blocked),
             None
         );
     }
