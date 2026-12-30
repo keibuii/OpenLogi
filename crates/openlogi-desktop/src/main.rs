@@ -112,10 +112,10 @@ fn main() -> Result<()> {
     // sync that lives on the event loop.
     let (asset_ctrl_tx, asset_commands) = tokio::sync::mpsc::unbounded_channel::<AssetCommand>();
 
-    // `with_assets` registers the embedded app logo
+    // The asset source registers the embedded app logo
     // ([`app_assets`]) plus the lucide SVGs that back
     // `gpui_kit::component::IconName`; without it `img()` / `Icon` would fail to load.
-    let app = gpui_kit::application().with_assets(app_assets::AppAssets);
+    let app = platform::application::new_application(app_assets::AppAssets);
 
     // URL scheme: `open openlogi://open-settings` from the agent's tray or
     // external apps. Works for both cold start (macOS launches the app then

@@ -58,9 +58,10 @@ appicon = { git = "https://github.com/AprilNEA/appicon", tag = "v0.1.1" }
 embed-resource = "3.0.9"
 serde_json.workspace = true
 
-# Window chrome, host OS string, and installed-app icon lookup only — the
+# Window chrome, host OS string, Mac model, and installed-app icon lookup only — the
 # menu-bar status item lives in the agent, not here.
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true, features = ["NSApplication", "NSAppearance"] }
 objc2-foundation = { workspace = true, features = ["NSProcessInfo", "NSString", "NSError"] }

@@ -1,0 +1,18 @@
+# Owner: openlogi-desktop's platform::application — how this process builds its
+# GPUI Application, and whether AccessKit runs in it.
+id: gui-application-owner
+language: rust
+severity: error
+message: Build the Application with platform::application::new_application; it turns AccessKit off on Touch Bar Macs, where closing a window would otherwise abort the process.
+files:
+  - crates/openlogi-desktop/src/**/*.rs
+ignores:
+  - crates/openlogi-desktop/src/platform/application.rs
+rule:
+  any:
+    - pattern: gpui_kit::application()
+    - pattern: gpui::application()
+    - pattern: Application::with_platform($$$)
+    - pattern: $PATH::Application::with_platform($$$)
+    - pattern: Application::new_inaccessible($$$)
+    - pattern: $PATH::Application::new_inaccessible($$$)

@@ -1,6 +1,7 @@
 //! Platform and OS integration helpers.
 
 pub mod app_icon;
+pub(crate) mod application;
 pub mod installation;
 pub mod os;
 #[cfg(target_os = "macos")]
