@@ -47,7 +47,10 @@ description = "Lightweight, local-first alternative to Logitech Options+ for HID
 hidpp = { package = "openlogi-hidpp", path = "crates/openlogi-hidpp", version = "0.9.0" }
 openlogi-device-registry = { path = "crates/openlogi-device-registry", version = "0.9.0" }
 openlogi-fixture = { path = "crates/openlogi-fixture", version = "0.9.0" }
-async-hid = { package = "openlogi-async-hid", version = "=0.5.3-openlogi.1" }
+# Pinned to the unpublished 0.5.3-openlogi.2: the published .1 panics on every
+# Windows write after one that completed with an error, which kills the agent's
+# inventory watcher. Return to the registry once .2 is on crates.io.
+async-hid = { package = "openlogi-async-hid", version = "=0.5.3-openlogi.2", git = "https://github.com/AprilNEA/async-hid", rev = "644340fa0e50832f9f98ff2e44554aa11395ae0e" }
 interprocess = { version = "2", features = ["tokio"] }
 # The agent <-> GUI RPC layer itself, over the `interprocess` transport above.
 # 0.38 is a hard floor: earlier releases hard-depend on opentelemetry 0.30 (not
